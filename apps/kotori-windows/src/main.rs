@@ -482,6 +482,81 @@ enum UiEvent {
     Disconnected(Option<String>),
 }
 
+/// 相手画面ズームの倍率範囲（1倍＝全体表示、最大5倍）。
+const REMOTE_ZOOM_MIN: f32 = 1.0;
+const REMOTE_ZOOM_MAX: f32 = 5.0;
+/// ホイール量（ポイント）→倍率の感度。Windowsの1ノッチは約40ポイント
+/// なので、exp(40 * 0.0025) ≒ 1.11倍／ノッチになる。
+const REMOTE_ZOOM_WHEEL_SPEED: f32 = 0.0025;
+
+/// 相手1人分の画面表示状態（ズーム倍率と表示位置）。
+///
+/// `offset` はズーム後の画像左上の位置を、表示枠のサイズを1とした
+/// 相対値で持つ（軸ごとに正規化）。ピクセルで持つとウィンドウを
+/// リサイズした時に見ている場所がずれるが、相対値なら保たれる。
+/// 1倍では offset は常に (0, 0) で、画像が表示枠にぴったり収まる。
+#[derive(Clone, Copy)]
+struct RemoteView {
+    zoom: f32,
+    offset: egui::Vec2,
+}
+
+impl Default for RemoteView {
+    fn default() -> Self {
+        Self {
+            zoom: REMOTE_ZOOM_MIN,
+            offset: egui::Vec2::ZERO,
+        }
+    }
+}
+
+impl RemoteView {
+    /// 全体表示に戻す（ダブルクリック用）。
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// 画像が表示枠を覆い続ける範囲に offset を収める。
+    /// 拡大時は画像の端が枠の内側に入って余白ができないようにし、
+    /// 1倍では (0, 0) に固定される。
+    fn clamp_offset(&mut self) {
+        let min = egui::Vec2::splat(1.0 - self.zoom);
+        self.offset = self.offset.clamp(min, egui::Vec2::ZERO);
+    }
+
+    /// カーソル位置を中心に倍率を変える。
+    /// `cursor` は表示枠内の相対位置（左上 (0,0) 〜 右下 (1,1)）。
+    /// カーソルの下にある画像上の点が、拡大後もカーソルの下に残る。
+    fn zoom_at(&mut self, cursor: egui::Vec2, factor: f32) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let cursor = cursor.clamp(egui::Vec2::ZERO, egui::Vec2::splat(1.0));
+        let new_zoom = (self.zoom * factor).clamp(REMOTE_ZOOM_MIN, REMOTE_ZOOM_MAX);
+        // カーソル下の点（1倍表示での相対座標）を固定して offset を解く
+        let point = (cursor - self.offset) / self.zoom;
+        self.offset = cursor - point * new_zoom;
+        self.zoom = new_zoom;
+        self.clamp_offset();
+    }
+
+    /// ドラッグで表示位置を動かす。`delta` は表示枠サイズを1とした相対量。
+    fn pan_by(&mut self, delta: egui::Vec2) {
+        if delta.is_finite() {
+            self.offset += delta;
+            self.clamp_offset();
+        }
+    }
+
+    /// 表示枠 `viewport` の中で、ズーム後の画像を描く矩形。
+    fn image_rect(&self, viewport: egui::Rect) -> egui::Rect {
+        egui::Rect::from_min_size(
+            viewport.min + self.offset * viewport.size(),
+            viewport.size() * self.zoom,
+        )
+    }
+}
+
 struct KotoriApp {
     server_url: String,
     room_code: String,
@@ -542,6 +617,8 @@ struct KotoriApp {
     screen_resend: Arc<AtomicBool>,
     /// 相手の画面テクスチャ（送信者ごと。2人同時共有でも混線しない）。
     remote_textures: BTreeMap<String, egui::TextureHandle>,
+    /// 相手画面のズーム・表示位置（送信者ごと。相手ごとに独立して保持）。
+    remote_views: BTreeMap<String, RemoteView>,
     /// デコード済みで未描画の相手画面（送信者ごと）。
     remote_frames: BTreeMap<String, (u32, u32, Vec<u8>)>,
     /// 音声状態の前回表示分（デバイス切替・復帰を検知して表示を更新する）。
@@ -620,6 +697,7 @@ impl Default for KotoriApp {
             selected_display: 0,
             screen_resend,
             remote_textures: BTreeMap::new(),
+            remote_views: BTreeMap::new(),
             remote_frames: BTreeMap::new(),
             audio_status_cache: None,
             audio_checked_at: None,
@@ -1237,6 +1315,7 @@ impl KotoriApp {
                     self.peers = peers.into_iter().map(|p| (p.peer_id.clone(), p)).collect();
                     // 再入室では peer_id が変わるため前の画面は捨てる
                     self.remote_textures.clear();
+                    self.remote_views.clear();
                     self.remote_frames.clear();
                     self.status = format!("部屋 {} に入室しました", self.room_code);
                     self.start_audio();
@@ -1248,6 +1327,7 @@ impl KotoriApp {
                 UiEvent::PeerLeft(id) => {
                     self.speaking_peers.remove(&id);
                     self.remote_textures.remove(&id);
+                    self.remote_views.remove(&id);
                     self.remote_frames.remove(&id);
                     if let Some(peer) = self.peers.remove(&id) {
                         self.status = format!("{} が退出しました", peer.display_name);
@@ -1258,8 +1338,9 @@ impl KotoriApp {
                         self.speaking_peers.remove(&peer.peer_id);
                     }
                     if !peer.sharing {
-                        // 共有を止めた相手の画面は残さない
+                        // 共有を止めた相手の画面は残さない（ズームも次回は全体表示から）
                         self.remote_textures.remove(&peer.peer_id);
+                        self.remote_views.remove(&peer.peer_id);
                         self.remote_frames.remove(&peer.peer_id);
                     }
                     self.peers.insert(peer.peer_id.clone(), peer);
@@ -1309,6 +1390,7 @@ impl KotoriApp {
                     // 退出後に前の相手の画面を残さない
                     self.remote_frames.clear();
                     self.remote_textures.clear();
+                    self.remote_views.clear();
                     self.last_remote_frame_at = None;
                     self.status = reason.unwrap_or_else(|| "切断しました".into());
                 }
@@ -2042,15 +2124,136 @@ impl eframe::App for KotoriApp {
                     .get(&peer.peer_id)
                     .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
                 if peer.sharing && fresh {
-                    if let Some(texture) = self.remote_textures.get(&peer.peer_id) {
-                        let size = texture.size_vec2();
+                    // テクスチャの借用を先に切ってから、相手ごとの表示状態を触る
+                    let texture = self
+                        .remote_textures
+                        .get(&peer.peer_id)
+                        .map(|texture| (texture.id(), texture.size_vec2()))
+                        .filter(|(_, size)| size.x > 0.0 && size.y > 0.0);
+                    if let Some((texture_id, size)) = texture {
+                        // 表示枠は従来どおり「横幅に収まる全体表示」の大きさで固定し、
+                        // ズームしてもページのレイアウト（高さ）は変えない。
+                        // はみ出した分は表示枠でクリップして描かない。
                         let max_w = ui.available_width();
                         let scale = (max_w / size.x).clamp(0.0, 1.0);
-                        ui.image((texture.id(), size * scale));
-                        continue;
+                        let viewport_size = size * scale;
+                        if viewport_size.min_elem() > 0.0 {
+                            let (rect, _) =
+                                ui.allocate_exact_size(viewport_size, egui::Sense::hover());
+                            let response = ui.interact(
+                                rect,
+                                ui.id()
+                                    .with(("kotori-remote-screen", peer.peer_id.as_str())),
+                                egui::Sense::click_and_drag(),
+                            );
+                            let view =
+                                self.remote_views.entry(peer.peer_id.clone()).or_default();
+                            // リサイズ・相手の解像度変更後も余白を作らない
+                            view.clamp_offset();
+
+                            // 画像上のホイールはズームに使う。ScrollArea はコンテンツ
+                            // 描画の後で smooth_scroll_delta を読むので、ここで消費
+                            // （0化）すればページ全体のスクロールと競合しない。
+                            // 倍率が上限・下限でも消費する（画像の上ではページは
+                            // スクロールせず、離れた場所でスクロールする）。
+                            let mut wheel = 0.0;
+                            let mut zoom_delta = 1.0;
+                            let mut pointer = None;
+                            if response.hovered() {
+                                ui.ctx().input_mut(|input| {
+                                    // 縦ホイールが本命。横だけの時（Shift+ホイール等）は横を使う
+                                    wheel = if input.smooth_scroll_delta.y != 0.0 {
+                                        input.smooth_scroll_delta.y
+                                    } else {
+                                        input.smooth_scroll_delta.x
+                                    };
+                                    input.smooth_scroll_delta = egui::Vec2::ZERO;
+                                    // Ctrl+ホイール／ピンチは egui が zoom_delta に変換する
+                                    zoom_delta = input.zoom_delta();
+                                    pointer = input.pointer.hover_pos();
+                                });
+                            }
+                            if response.double_clicked() {
+                                view.reset();
+                            } else {
+                                if response.dragged_by(egui::PointerButton::Primary) {
+                                    view.pan_by(response.drag_delta() / viewport_size);
+                                }
+                                if wheel != 0.0 || zoom_delta != 1.0 {
+                                    if let Some(pointer) = pointer {
+                                        let cursor = (pointer - rect.min) / viewport_size;
+                                        let factor =
+                                            (wheel * REMOTE_ZOOM_WHEEL_SPEED).exp() * zoom_delta;
+                                        view.zoom_at(cursor, factor);
+                                    }
+                                    // ホイールの滑らかさの残り（次フレーム以降の分）も
+                                    // すぐ処理できるよう再描画を促す
+                                    ui.ctx().request_repaint();
+                                }
+                            }
+                            let hovered = response.hovered();
+                            let cursor_icon = if response.dragged() {
+                                egui::CursorIcon::Grabbing
+                            } else if view.zoom > REMOTE_ZOOM_MIN {
+                                egui::CursorIcon::Grab
+                            } else {
+                                egui::CursorIcon::ZoomIn
+                            };
+                            let _ = response.on_hover_cursor(cursor_icon);
+
+                            // with_clip_rect は ScrollArea のクリップとも交差するので、
+                            // スクロールで半分隠れた時も枠の外へはみ出さない
+                            let painter = ui.painter().with_clip_rect(rect);
+                            painter.rect_filled(
+                                rect,
+                                0.0,
+                                egui::Color32::from_rgb(17, 17, 17),
+                            );
+                            painter.image(
+                                texture_id,
+                                view.image_rect(rect),
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                                egui::Color32::WHITE,
+                            );
+                            if hovered || view.zoom > REMOTE_ZOOM_MIN {
+                                let badge = if view.zoom > REMOTE_ZOOM_MIN {
+                                    format!(
+                                        "{:.1}x ・ ドラッグで移動 ・ ダブルクリックで戻す",
+                                        view.zoom
+                                    )
+                                } else {
+                                    "ホイールで拡大".to_string()
+                                };
+                                let galley = painter.layout_no_wrap(
+                                    badge,
+                                    egui::FontId::proportional(13.0),
+                                    egui::Color32::from_rgb(250, 246, 238),
+                                );
+                                let badge_rect = egui::Rect::from_min_size(
+                                    rect.min + egui::vec2(8.0, 8.0),
+                                    galley.size() + egui::vec2(16.0, 8.0),
+                                );
+                                painter.rect_filled(
+                                    badge_rect,
+                                    6.0,
+                                    egui::Color32::from_black_alpha(160),
+                                );
+                                painter.galley(
+                                    badge_rect.min + egui::vec2(8.0, 4.0),
+                                    galley,
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            continue;
+                        }
                     }
                 }
-                // 共有停止・映像が来ていない時は残像ではなく NO INPUT SIGNAL
+                // 共有停止・映像が来ていない時は残像ではなく NO INPUT SIGNAL。
+                // 一時的に映像が途切れただけならズーム状態は保持し、再開時に
+                // そのままの倍率・位置で戻る（共有停止時は PeerState で破棄済み）
                 let w = ui.available_width().max(160.0);
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(w, w * 9.0 / 16.0), egui::Sense::hover());
@@ -2494,5 +2697,72 @@ mod tests {
         let (active, orphaned) = joins.reap_finished().await;
         assert!(active.is_none());
         assert!(orphaned.is_empty());
+    }
+
+    #[test]
+    fn remote_view_zoom_keeps_point_under_cursor() {
+        let mut view = RemoteView::default();
+        let cursor = egui::vec2(0.25, 0.75);
+        view.zoom_at(cursor, 2.0);
+        assert_eq!(view.zoom, 2.0);
+        assert_eq!(view.offset, egui::vec2(-0.25, -0.75));
+        // カーソル下の画像上の点は拡大前後で同じ
+        assert_eq!((cursor - view.offset) / view.zoom, cursor);
+        // そのままカーソル中心で戻すと全体表示に正確に戻る
+        view.zoom_at(cursor, 0.5);
+        assert_eq!(view.zoom, 1.0);
+        assert_eq!(view.offset, egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn remote_view_zoom_clamps_to_1_to_5() {
+        let mut view = RemoteView::default();
+        view.zoom_at(egui::vec2(0.5, 0.5), 100.0);
+        assert_eq!(view.zoom, REMOTE_ZOOM_MAX);
+        view.zoom_at(egui::vec2(0.5, 0.5), 0.001);
+        assert_eq!(view.zoom, REMOTE_ZOOM_MIN);
+        assert_eq!(view.offset, egui::Vec2::ZERO);
+        // 不正な倍率では状態を壊さない
+        view.zoom_at(egui::vec2(0.5, 0.5), f32::NAN);
+        view.zoom_at(egui::vec2(0.5, 0.5), 0.0);
+        assert_eq!(view.zoom, REMOTE_ZOOM_MIN);
+        assert_eq!(view.offset, egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn remote_view_offset_never_leaves_a_gap() {
+        // 左上隅で拡大しても左上が枠の左上に残る
+        let mut view = RemoteView::default();
+        view.zoom_at(egui::Vec2::ZERO, 5.0);
+        assert_eq!(view.offset, egui::Vec2::ZERO);
+        // 右下隅で拡大すると画像の右下が枠の右下に合う
+        let mut view = RemoteView::default();
+        view.zoom_at(egui::vec2(1.0, 1.0), 5.0);
+        assert_eq!(view.offset, egui::vec2(-4.0, -4.0));
+        // ドラッグで行き過ぎても端で止まる（余白が出ない）
+        view.pan_by(egui::vec2(10.0, 10.0));
+        assert_eq!(view.offset, egui::Vec2::ZERO);
+        view.pan_by(egui::vec2(-10.0, -10.0));
+        assert_eq!(view.offset, egui::vec2(-4.0, -4.0));
+        // 1倍ではドラッグしても動かない
+        view.reset();
+        view.pan_by(egui::vec2(-1.0, -1.0));
+        assert_eq!(view.zoom, REMOTE_ZOOM_MIN);
+        assert_eq!(view.offset, egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn remote_view_image_rect_scales_about_offset() {
+        let mut view = RemoteView::default();
+        view.zoom_at(egui::vec2(0.25, 0.75), 2.0);
+        let viewport = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(400.0, 200.0));
+        let rect = view.image_rect(viewport);
+        assert_eq!(rect.min, egui::pos2(0.0, -100.0));
+        assert_eq!(rect.size(), egui::vec2(800.0, 400.0));
+        // 表示枠が変わっても相対位置は保たれる（リサイズで見失わない）
+        let bigger = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 400.0));
+        let rect = view.image_rect(bigger);
+        assert_eq!(rect.min, egui::pos2(-200.0, -300.0));
+        assert_eq!(rect.size(), egui::vec2(1600.0, 800.0));
     }
 }

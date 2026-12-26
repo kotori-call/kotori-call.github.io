@@ -30,6 +30,9 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.util.TypedValue
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.view.Gravity
@@ -46,6 +49,7 @@ import java.net.NetworkInterface
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
+import kotlin.math.min
 
 /**
  * 最小限のKotlinシェル。Composeは使わず素のViewで軽く保つ。
@@ -70,6 +74,15 @@ class MainActivity : Activity() {
     private lateinit var shareButton: Button
     private lateinit var remoteView: ImageView
     private lateinit var noSignalView: TextView
+    /** 相手画面のズーム状態。View変換（scale/translation）だけで表現し、
+     *  ビットマップ更新（setImageBitmap/invalidate）には一切触れない。 */
+    private var remoteScale = 1f
+    private var remoteTransX = 0f
+    private var remoteTransY = 0f
+    /** ドラッグ移動を追う指。ピンチ中・指の入れ替わりで跳ねないよう管理する。 */
+    private var remoteDragPointerId = MotionEvent.INVALID_POINTER_ID
+    private var remoteDragLastX = 0f
+    private var remoteDragLastY = 0f
     private var lastRemoteFrameMs: Long = 0L
     private var everShared: Boolean = false
     private lateinit var tailscaleLabel: TextView
@@ -357,7 +370,9 @@ class MainActivity : Activity() {
         remoteView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             adjustViewBounds = true
-            contentDescription = "相手の画面"
+            contentDescription = "相手の画面（ピンチで拡大、ドラッグで移動、ダブルタップで戻す）"
+            // タッチは枠（remoteFrame）側でまとめて受ける
+            isClickable = false
             setBackgroundColor(Color.rgb(17, 17, 17))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -371,6 +386,9 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setBackgroundColor(Color.rgb(17, 17, 17))
             visibility = View.GONE
+            // NO INPUT SIGNAL表示中も枠のズーム操作（特にリセット）を塞がない。
+            // この表示自体はズーム対象外で、常に枠いっぱいに重なる。
+            isClickable = false
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -381,9 +399,13 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 (240f * resources.displayMetrics.density).toInt()
             )
+            // ズームで枠外へはみ出した相手画面はここでクリップする
+            clipChildren = true
+            clipToPadding = true
             addView(remoteView)
             addView(noSignalView)
         }
+        setupRemoteZoom(remoteFrame)
         root.addView(remoteFrame)
         // 部品が増えて画面に収まらない端末でも下部まで見えるよう
         // 全体をスクロール可能にする。
@@ -450,6 +472,168 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    // ---- 相手画面のズーム（ピンチ / ドラッグ / ダブルタップ） ----
+
+    /**
+     * 相手画面にピンチズーム（1〜5倍）＋ドラッグ移動、ダブルタップで
+     * リセットを付ける。拡大は remoteView の View変換だけで行うので、
+     * フレーム更新（setImageBitmap/invalidate）や NO INPUT SIGNAL の
+     * 重なり表示はそのまま動く。枠外は remoteFrame の clipChildren で切る。
+     */
+    private fun setupRemoteZoom(remoteFrame: FrameLayout) {
+        val scaleDetector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    val oldScale = remoteScale
+                    val newScale = (oldScale * detector.scaleFactor)
+                        .coerceIn(REMOTE_MIN_SCALE, REMOTE_MAX_SCALE)
+                    if (newScale != oldScale && remoteView.width > 0) {
+                        // 指の中心（焦点）の下にある絵が動かないよう移動量を補正する。
+                        // 変換の中心は remoteView 中央（pivot）なので、焦点も
+                        // 中央からの相対座標で扱う。
+                        val ratio = newScale / oldScale
+                        val focusX = detector.focusX - remoteView.width / 2f
+                        val focusY = detector.focusY - remoteView.height / 2f
+                        remoteTransX = focusX - ratio * (focusX - remoteTransX)
+                        remoteTransY = focusY - ratio * (focusY - remoteTransY)
+                        remoteScale = newScale
+                        applyRemoteZoom()
+                    }
+                    return true
+                }
+            }
+        )
+        val gestureDetector = GestureDetector(
+            this,
+            object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    resetRemoteZoom()
+                    return true
+                }
+            }
+        )
+        remoteFrame.setOnTouchListener { view, event ->
+            scaleDetector.onTouchEvent(event)
+            gestureDetector.onTouchEvent(event)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    // 枠の上では親ScrollViewにスクロールを横取りさせない
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                    remoteDragPointerId = event.getPointerId(0)
+                    remoteDragLastX = event.x
+                    remoteDragLastY = event.y
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    // ピンチ中はドラッグ扱いしない（焦点補正に任せる）
+                    if (!scaleDetector.isInProgress &&
+                        remoteDragPointerId != MotionEvent.INVALID_POINTER_ID
+                    ) {
+                        val index = event.findPointerIndex(remoteDragPointerId)
+                        if (index >= 0) {
+                            val x = event.getX(index)
+                            val y = event.getY(index)
+                            if (remoteScale > REMOTE_MIN_SCALE) {
+                                remoteTransX += x - remoteDragLastX
+                                remoteTransY += y - remoteDragLastY
+                                applyRemoteZoom()
+                            }
+                            remoteDragLastX = x
+                            remoteDragLastY = y
+                        }
+                    }
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
+                    // 片指が離れたら残った指をドラッグ基準に付け替える。
+                    // 付け替えないとピンチ終了直後に絵が跳ねる。
+                    val upIndex = event.actionIndex
+                    val upId = event.getPointerId(upIndex)
+                    if (upId == remoteDragPointerId) {
+                        val nextIndex = if (upIndex == 0) 1 else 0
+                        if (nextIndex < event.pointerCount) {
+                            remoteDragPointerId = event.getPointerId(nextIndex)
+                            remoteDragLastX = event.getX(nextIndex)
+                            remoteDragLastY = event.getY(nextIndex)
+                        } else {
+                            remoteDragPointerId = MotionEvent.INVALID_POINTER_ID
+                        }
+                    } else {
+                        val index = event.findPointerIndex(remoteDragPointerId)
+                        if (index >= 0) {
+                            remoteDragLastX = event.getX(index)
+                            remoteDragLastY = event.getY(index)
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    remoteDragPointerId = MotionEvent.INVALID_POINTER_ID
+                    view.parent?.requestDisallowInterceptTouchEvent(false)
+                }
+            }
+            true
+        }
+        // 回転などで枠の大きさが変わったら pivot と移動クランプを合わせ直す
+        remoteFrame.addOnLayoutChangeListener { _, left, top, right, bottom,
+                oldLeft, oldTop, oldRight, oldBottom ->
+            if (right - left != oldRight - oldLeft ||
+                bottom - top != oldBottom - oldTop
+            ) {
+                applyRemoteZoom()
+            }
+        }
+    }
+
+    /** ズーム倍率と移動量を remoteView へ反映する（移動量はここでクランプ）。 */
+    private fun applyRemoteZoom() {
+        if (!::remoteView.isInitialized) return
+        clampRemoteTranslation()
+        if (remoteView.width > 0 && remoteView.height > 0) {
+            remoteView.pivotX = remoteView.width / 2f
+            remoteView.pivotY = remoteView.height / 2f
+        }
+        remoteView.scaleX = remoteScale
+        remoteView.scaleY = remoteScale
+        remoteView.translationX = remoteTransX
+        remoteView.translationY = remoteTransY
+    }
+
+    /**
+     * 移動量を、拡大後の絵の端が枠の内側へ入り込まない範囲に収める。
+     * FIT_CENTER のレターボックス分を除いた実際の映像矩形で計算するので、
+     * 縦長/横長の画面でも黒帯側へ無駄に寄せられない。映像が枠より
+     * 小さい方向（倍率が足りない方向）は中央固定になる。
+     */
+    private fun clampRemoteTranslation() {
+        val viewWidth = remoteView.width
+        val viewHeight = remoteView.height
+        if (viewWidth <= 0 || viewHeight <= 0) return
+        var contentWidth = viewWidth.toFloat()
+        var contentHeight = viewHeight.toFloat()
+        val bitmap = remoteBitmap
+        if (bitmap != null && bitmap.width > 0 && bitmap.height > 0) {
+            val fit = min(
+                viewWidth.toFloat() / bitmap.width,
+                viewHeight.toFloat() / bitmap.height
+            )
+            contentWidth = bitmap.width * fit
+            contentHeight = bitmap.height * fit
+        }
+        val maxTransX = max(0f, (contentWidth * remoteScale - viewWidth) / 2f)
+        val maxTransY = max(0f, (contentHeight * remoteScale - viewHeight) / 2f)
+        remoteTransX = remoteTransX.coerceIn(-maxTransX, maxTransX)
+        remoteTransY = remoteTransY.coerceIn(-maxTransY, maxTransY)
+    }
+
+    /** ダブルタップ／退出／切断で等倍・中央へ戻す。 */
+    private fun resetRemoteZoom() {
+        remoteScale = REMOTE_MIN_SCALE
+        remoteTransX = 0f
+        remoteTransY = 0f
+        applyRemoteZoom()
+    }
+
     // ---- UI更新 ----
 
     private fun refreshUi() {
@@ -465,6 +649,7 @@ class MainActivity : Activity() {
             roomCodeLabel.text = ""
             remoteView.setImageBitmap(null)
             remoteBitmap = null
+            resetRemoteZoom()
             toast("切断されました")
         }
         // 前面サービス／画面共有の開始失敗はサービス側からここで拾って表示する。
@@ -508,6 +693,9 @@ class MainActivity : Activity() {
             bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             remoteBitmap = bitmap
             remoteView.setImageBitmap(bitmap)
+            // 解像度（縦横比）が変わったら移動クランプだけ合わせ直す。
+            // ズーム自体は維持し、以降のフレーム更新にも影響しない。
+            applyRemoteZoom()
         }
         // ARGB_8888 のメモリ配置は R,G,B,A なので RGBA をそのまま流し込める
         bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frame))
@@ -768,6 +956,7 @@ class MainActivity : Activity() {
         roomCodeLabel.text = ""
         remoteView.setImageBitmap(null)
         remoteBitmap = null
+        resetRemoteZoom()
         updateButtons()
         // 退出完了まで再入室を止める（先に再入室すると、遅れて終わる
         // 退出処理が新しい通話を切ってしまう）
@@ -1277,5 +1466,7 @@ class MainActivity : Activity() {
         private const val SAMPLE_RATE = 48_000
         private const val FRAME_SAMPLES = 960 // 20ms
         private const val UI_TICK_MS = 50L
+        private const val REMOTE_MIN_SCALE = 1f
+        private const val REMOTE_MAX_SCALE = 5f
     }
 }

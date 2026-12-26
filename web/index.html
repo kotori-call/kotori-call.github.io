@@ -29,9 +29,13 @@
   ul#peers li{padding:8px 12px;border:1px solid var(--line);border-radius:10px;margin:6px 0;background:#fff}
   li.speaking{outline:2px solid var(--green)}
   .videos{display:grid;grid-template-columns:1fr;gap:12px}
-  figure{margin:0;position:relative}
-  video{width:100%;background:#111;border-radius:12px;aspect-ratio:16/9;object-fit:contain;display:block}
-  .noSignal{position:absolute;inset:0 0 24px;display:flex;align-items:center;justify-content:center;background:#111;color:#FAF6EE;border-radius:12px;font-weight:700;letter-spacing:3px;font-size:clamp(16px,4vw,28px)}
+  figure{margin:0}
+  .videoFrame{position:relative;overflow:hidden;background:#111;border-radius:12px;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+  .videoFrame.zoomed{cursor:grab}
+  .videoFrame.zoomed:active{cursor:grabbing}
+  .videoFrame.zoomed video{will-change:transform}
+  video{width:100%;background:#111;border-radius:12px;aspect-ratio:16/9;object-fit:contain;display:block;transform-origin:center center;touch-action:none}
+  .noSignal{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#111;color:#FAF6EE;border-radius:12px;font-weight:700;letter-spacing:3px;font-size:clamp(16px,4vw,28px);touch-action:none}
   .noSignal.hidden{display:none}
   figcaption{font-size:14px;color:var(--brown)}
   .small{font-size:13px;color:var(--brown)}
@@ -409,6 +413,9 @@ setInterval(()=>{ // 発話表示＋NO INPUT SIGNAL判定
       const live=p.info.sharing&&p.videoTrack&&p.videoTrack.readyState==="live"
         &&!p.videoTrack.muted&&v.readyState>=2&&Date.now()-p.lastFrameAt<2000;
       p.noSignal.classList.toggle("hidden",!!live);
+      // 共有終了・映像トラック終了時はズームを戻す（一時的なフレーム停滞では戻さない）
+      if((!p.info.sharing||!p.videoTrack||p.videoTrack.readyState!=="live"||p.videoTrack.muted)&&p.resetZoom)p.resetZoom();
+      if(p.clampZoom)p.clampZoom(); // リサイズ時も枠内に収める
     }
   }
 },250);
@@ -423,6 +430,97 @@ function renderPeers(){
     p.li.textContent=`${p.info.display_name}${p.info.muted?" 🔇":" 🎙"}${p.info.sharing?" 🖥 共有中":""}`;
     ul.appendChild(p.li);
   }
+}
+
+// 相手画面のズーム（ピンチ／ホイールで1〜5倍、ドラッグ移動、ダブルタップ／ダブルクリックでリセット）
+// video要素へのCSS transformのみで、srcObjectには触らないので映像更新は止まらない
+function attachZoom(frame,video,isEnabled){
+  const MIN=1,MAX=5;
+  let scale=1,tx=0,ty=0;
+  const pointers=new Map(); // pointerId -> 枠中心基準の座標
+  let pinch=null,down=null,lastTap=null;
+  const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+  function render(){
+    video.style.transform=(scale===1&&tx===0&&ty===0)?""
+      :`translate(${tx}px,${ty}px) scale(${scale})`;
+    frame.classList.toggle("zoomed",scale>1);
+  }
+  function clampPan(){
+    const r=frame.getBoundingClientRect();
+    if(!r.width||!r.height)return;
+    const mx=(scale-1)*r.width/2,my=(scale-1)*r.height/2;
+    const nx=clamp(tx,-mx,mx),ny=clamp(ty,-my,my);
+    if(nx!==tx||ny!==ty){tx=nx;ty=ny;render();}
+  }
+  function reset(){
+    if(scale===1&&tx===0&&ty===0)return;
+    scale=1;tx=0;ty=0;render();
+  }
+  function centerPoint(e){
+    const r=frame.getBoundingClientRect();
+    return {x:e.clientX-r.left-r.width/2,y:e.clientY-r.top-r.height/2};
+  }
+  // oldMidの下にあった映像上の点をnewMidへ保ったまま倍率を変える（カーソル／ピンチ中心基準）
+  function zoomAt(oldMid,newMid,newScale){
+    newScale=clamp(newScale,MIN,MAX);
+    const qx=(oldMid.x-tx)/scale,qy=(oldMid.y-ty)/scale;
+    scale=newScale;tx=newMid.x-qx*scale;ty=newMid.y-qy*scale;
+    if(scale===1){tx=0;ty=0;}
+    clampPan();render();
+  }
+  function pinchFromPointers(){
+    const [a,b]=[...pointers.values()];
+    return {dist:Math.hypot(a.x-b.x,a.y-b.y),mid:{x:(a.x+b.x)/2,y:(a.y+b.y)/2}};
+  }
+  frame.addEventListener("pointerdown",e=>{
+    if(!isEnabled())return; // 映像なし（NO INPUT SIGNAL）時は無効
+    try{frame.setPointerCapture(e.pointerId);}catch{}
+    pointers.set(e.pointerId,centerPoint(e));
+    if(pointers.size===1)down={id:e.pointerId,t:Date.now(),p:centerPoint(e)};
+    else{down=null;pinch=pinchFromPointers();}
+  });
+  frame.addEventListener("pointermove",e=>{
+    if(!pointers.has(e.pointerId))return;
+    if(!isEnabled()){pointers.clear();pinch=null;down=null;return;}
+    const prev=pointers.get(e.pointerId),cur=centerPoint(e);
+    pointers.set(e.pointerId,cur);
+    if(pointers.size>=2&&pinch){
+      const now=pinchFromPointers();
+      if(pinch.dist>0&&now.dist>0)zoomAt(pinch.mid,now.mid,scale*now.dist/pinch.dist);
+      pinch=now;
+    }else if(pointers.size===1&&scale>1){
+      tx+=cur.x-prev.x;ty+=cur.y-prev.y;clampPan();render();
+    }
+  });
+  function endPointer(e){
+    if(!pointers.has(e.pointerId))return;
+    pointers.delete(e.pointerId);
+    pinch=pointers.size>=2?pinchFromPointers():null;
+    if(e.type==="pointerup"&&down&&down.id===e.pointerId){
+      const p=centerPoint(e),now=Date.now();
+      if(now-down.t<300&&Math.hypot(p.x-down.p.x,p.y-down.p.y)<10){
+        if(lastTap&&now-lastTap.t<350&&Math.hypot(p.x-lastTap.p.x,p.y-lastTap.p.y)<40){
+          reset();lastTap=null;
+        }else lastTap={t:now,p};
+      }else lastTap=null;
+    }
+    if(pointers.size===0)down=null;
+  }
+  frame.addEventListener("pointerup",endPointer);
+  frame.addEventListener("pointercancel",endPointer);
+  frame.addEventListener("dblclick",e=>{e.preventDefault();reset();});
+  frame.addEventListener("wheel",e=>{
+    if(!isEnabled())return; // 映像なし時はページスクロールを妨げない
+    e.preventDefault();
+    const k=e.ctrlKey?0.01:(e.deltaMode===1?0.05:(e.deltaMode===2?0.5:0.0015));
+    const p=centerPoint(e);
+    zoomAt(p,p,scale*Math.exp(-e.deltaY*k));
+  },{passive:false});
+  // iOS Safariのページ全体ピンチズーム・長押しメニューと競合させない
+  frame.addEventListener("gesturestart",e=>e.preventDefault());
+  frame.addEventListener("gesturechange",e=>e.preventDefault());
+  frame.addEventListener("contextmenu",e=>{if(isEnabled())e.preventDefault();});
+  return {reset,clamp:clampPan};
 }
 
 async function createPeer(info){
@@ -446,13 +544,19 @@ async function createPeer(info){
   };
   // 相手が入ったら画面枠を先に作り、映像が来るまで NO INPUT SIGNAL
   peer.figure=document.createElement("figure");
+  peer.frame=document.createElement("div");
+  peer.frame.className="videoFrame"; // ズームした映像を枠内にクリップする
   peer.videoEl=document.createElement("video");
   peer.videoEl.autoplay=true; peer.videoEl.playsInline=true; peer.videoEl.muted=true;
   peer.noSignal=document.createElement("div");
   peer.noSignal.className="noSignal"; peer.noSignal.textContent="NO INPUT SIGNAL";
   const cap=document.createElement("figcaption");
-  cap.textContent=info.display_name+" の画面";
-  peer.figure.append(peer.videoEl,peer.noSignal,cap);
+  cap.textContent=info.display_name+" の画面（ピンチ／ホイールでズーム、ドラッグで移動、ダブルタップ／ダブルクリックでリセット）";
+  peer.frame.append(peer.videoEl,peer.noSignal);
+  peer.figure.append(peer.frame,cap);
+  const zoom=attachZoom(peer.frame,peer.videoEl,()=>!!(peer.info.sharing&&peer.videoTrack
+    &&peer.videoTrack.readyState==="live"&&!peer.videoTrack.muted&&peer.videoEl.readyState>=2));
+  peer.resetZoom=zoom.reset; peer.clampZoom=zoom.clamp;
   $("videos").appendChild(peer.figure);
   peer.lastVideoTime=-1; peer.lastFrameAt=0;
   pc.ontrack=ev=>{

@@ -188,10 +188,14 @@ struct ContentView: View {
                 Text("相手の画面")
                     .font(.headline)
                 if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .cornerRadius(8)
+                    // 画像が毎フレーム差し替わってもズーム状態は
+                    // ZoomableRemoteImage 側の @State に残る。
+                    // 映像が途切れて nil になると NO INPUT SIGNAL に
+                    // 切り替わり、ズームもリセットされる。
+                    ZoomableRemoteImage(image: image)
+                    Text("ピンチで拡大・ドラッグで移動・ダブルタップでリセット")
+                        .font(.caption)
+                        .foregroundColor(KotoriTheme.muted)
                 } else {
                     // 共有停止・映像が来ていない時は残像ではなく表示する
                     Text("NO INPUT SIGNAL")
@@ -288,6 +292,118 @@ struct ContentView: View {
             .overlay(
                 RoundedRectangle(cornerRadius: 16)
                     .stroke(KotoriTheme.nest.opacity(0.35), lineWidth: 1))
+    }
+}
+
+/// 相手画面のピンチズーム表示。
+/// 倍率 1〜5、ドラッグ移動（端でクランプ）、ダブルタップでリセット。
+/// deployment target は iOS 16.0 なので、MagnificationGesture など
+/// iOS 16 以前からある API のみ使う（MagnifyGesture は iOS 17+ で不可）。
+private struct ZoomableRemoteImage: View {
+    let image: UIImage
+
+    /// 現在の倍率と移動量（表示に使う値）。
+    @State private var scale: CGFloat = 1
+    @State private var offset: CGSize = .zero
+    /// ジェスチャ開始時点の倍率と移動量。
+    /// MagnificationGesture / DragGesture の値は開始からの累積なので、
+    /// これに足し合わせる形で現在の値を出す。
+    @State private var baseScale: CGFloat = 1
+    @State private var baseOffset: CGSize = .zero
+
+    private var imageAspectRatio: CGFloat {
+        guard image.size.height > 0 else { return 16 / 9 }
+        return image.size.width / image.size.height
+    }
+
+    var body: some View {
+        // 枠の大きさは元の Image(scaledToFit) と同じく画像のアスペクト比で
+        // 決め、ズームしてもレイアウトの高さが変わらないようにする。
+        Color.clear
+            .aspectRatio(imageAspectRatio, contentMode: .fit)
+            .overlay(
+                GeometryReader { geo in
+                    ZStack {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .scaleEffect(scale)
+                            .offset(offset)
+                    }
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    // ジェスチャの当たり判定は変形しない枠全体に付ける。
+                    // 画像に付けると、パンして空いた部分からドラッグを
+                    // 始められなくなる。
+                    .contentShape(Rectangle())
+                    // 等倍のときはドラッグを無効にして、親の ScrollView の
+                    // スクロールを邪魔しない。拡大中だけパンに使う。
+                    .gesture(
+                        dragGesture(containerSize: geo.size),
+                        including: scale > 1 ? .all : .none)
+                    .simultaneousGesture(
+                        magnificationGesture(containerSize: geo.size))
+                    .onTapGesture(count: 2) {
+                        reset()
+                    }
+                }
+            )
+            .clipped()
+            .cornerRadius(8)
+    }
+
+    private func magnificationGesture(containerSize: CGSize) -> some Gesture {
+        MagnificationGesture()
+            .onChanged { value in
+                scale = clampedScale(baseScale * value)
+                // 縮小した分だけ移動範囲も狭くなるので再クランプする
+                // （倍率 1 では移動量が自動的に 0 になる）。
+                offset = clampedOffset(
+                    offset, scale: scale, containerSize: containerSize)
+            }
+            .onEnded { _ in
+                baseScale = scale
+                baseOffset = offset
+            }
+    }
+
+    private func dragGesture(containerSize: CGSize) -> some Gesture {
+        // minimumDistance を少し付け、ダブルタップと競合しないようにする。
+        DragGesture(minimumDistance: 4)
+            .onChanged { value in
+                offset = clampedOffset(
+                    CGSize(
+                        width: baseOffset.width + value.translation.width,
+                        height: baseOffset.height + value.translation.height),
+                    scale: scale, containerSize: containerSize)
+            }
+            .onEnded { _ in
+                baseOffset = offset
+            }
+    }
+
+    private func reset() {
+        withAnimation(.easeOut(duration: 0.25)) {
+            scale = 1
+            baseScale = 1
+            offset = .zero
+            baseOffset = .zero
+        }
+    }
+
+    private func clampedScale(_ value: CGFloat) -> CGFloat {
+        min(max(value, 1), 5)
+    }
+
+    /// 拡大した画像の端が枠の端より内側に入らない範囲に移動量を収める。
+    private func clampedOffset(
+        _ value: CGSize, scale: CGFloat, containerSize: CGSize
+    ) -> CGSize {
+        let maxX = max(0, containerSize.width * (scale - 1) / 2)
+        let maxY = max(0, containerSize.height * (scale - 1) / 2)
+        return CGSize(
+            width: min(max(value.width, -maxX), maxX),
+            height: min(max(value.height, -maxY), maxY))
     }
 }
 
