@@ -19,9 +19,7 @@ struct ContentView: View {
                     if model.isInRoom {
                         roomCard
                         participantsCard
-                        if let image = model.remoteImage {
-                            remoteScreenCard(image: image)
-                        }
+                        remoteScreenCard(image: model.remoteImage)
                         controlsCard
                         shareCard
                     } else {
@@ -184,15 +182,26 @@ struct ContentView: View {
         }
     }
 
-    private func remoteScreenCard(image: UIImage) -> some View {
+    private func remoteScreenCard(image: UIImage?) -> some View {
         card {
             VStack(alignment: .leading, spacing: 8) {
                 Text("相手の画面")
                     .font(.headline)
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFit()
-                    .cornerRadius(8)
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .cornerRadius(8)
+                } else {
+                    // 共有停止・映像が来ていない時は残像ではなく表示する
+                    Text("NO INPUT SIGNAL")
+                        .font(.title3.bold())
+                        .foregroundColor(Color(red: 0.98, green: 0.96, blue: 0.93))
+                        .frame(maxWidth: .infinity)
+                        .aspectRatio(16 / 9, contentMode: .fit)
+                        .background(Color(red: 0.07, green: 0.07, blue: 0.07))
+                        .cornerRadius(8)
+                }
             }
         }
     }

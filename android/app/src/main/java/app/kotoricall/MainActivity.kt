@@ -32,7 +32,9 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.View
 import android.view.ViewGroup
+import android.view.Gravity
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -67,6 +69,9 @@ class MainActivity : Activity() {
     private lateinit var speakerButton: Button
     private lateinit var shareButton: Button
     private lateinit var remoteView: ImageView
+    private lateinit var noSignalView: TextView
+    private var lastRemoteFrameMs: Long = 0L
+    private var everShared: Boolean = false
     private lateinit var tailscaleLabel: TextView
     private lateinit var tailscaleButton: Button
     /** 権限エラー等のローカル案内。statusは定期更新で上書きされるので分ける。 */
@@ -353,13 +358,33 @@ class MainActivity : Activity() {
             scaleType = ImageView.ScaleType.FIT_CENTER
             adjustViewBounds = true
             contentDescription = "相手の画面"
-            // ScrollView 内では weight が効かないので固定高さ（240dp）。
+            setBackgroundColor(Color.rgb(17, 17, 17))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        noSignalView = TextView(this).apply {
+            text = "NO INPUT SIGNAL"
+            textSize = 22f
+            setTextColor(Color.rgb(250, 246, 238))
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.rgb(17, 17, 17))
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val remoteFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 (240f * resources.displayMetrics.density).toInt()
             )
+            addView(remoteView)
+            addView(noSignalView)
         }
-        root.addView(remoteView)
+        root.addView(remoteFrame)
         // 部品が増えて画面に収まらない端末でも下部まで見えるよう
         // 全体をスクロール可能にする。
         val scrollView = ScrollView(this).apply {
@@ -468,6 +493,12 @@ class MainActivity : Activity() {
         updateButtons()
         status.text = NativeBridge.statusText()
 
+        // 共有停止・映像が来ていない時は NO INPUT SIGNAL（残像を出さない）
+        if (joined && everShared &&
+            SystemClock.uptimeMillis() - lastRemoteFrameMs > 3000L
+        ) {
+            noSignalView.visibility = View.VISIBLE
+        }
         val frame = NativeBridge.pollVideoFrame() ?: return
         val width = NativeBridge.videoWidth()
         val height = NativeBridge.videoHeight()
@@ -481,6 +512,9 @@ class MainActivity : Activity() {
         // ARGB_8888 のメモリ配置は R,G,B,A なので RGBA をそのまま流し込める
         bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frame))
         remoteView.invalidate()
+        lastRemoteFrameMs = SystemClock.uptimeMillis()
+        everShared = true
+        noSignalView.visibility = View.GONE
     }
 
     private fun updateButtons() {

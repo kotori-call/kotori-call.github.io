@@ -551,6 +551,8 @@ struct KotoriApp {
     audio_checked_at: Option<std::time::Instant>,
     /// 相手の画面フレームを最後に受け取った時刻（受信中は再描画を速くする）。
     last_remote_frame_at: Option<std::time::Instant>,
+    remote_frame_at: BTreeMap<String, std::time::Instant>,
+    ever_shared: std::collections::BTreeSet<String>,
     /// 日本語フォントが全滅した時の警告（画面上部に出す）。
     font_warning: Option<String>,
     /// 表示名が空のまま作成／入室しようとした時のエラー（入力欄のすぐ下に出す）。
@@ -622,6 +624,8 @@ impl Default for KotoriApp {
             audio_status_cache: None,
             audio_checked_at: None,
             last_remote_frame_at: None,
+            remote_frame_at: BTreeMap::new(),
+            ever_shared: std::collections::BTreeSet::new(),
             font_warning: None,
             name_error: None,
         }
@@ -1274,6 +1278,9 @@ impl KotoriApp {
                     }
                 }
                 UiEvent::RemoteVideo(peer_id, w, h, rgba) => {
+                    self.remote_frame_at
+                        .insert(peer_id.clone(), std::time::Instant::now());
+                    self.ever_shared.insert(peer_id.clone());
                     self.remote_frames.insert(peer_id, (w, h, rgba));
                     self.last_remote_frame_at = Some(std::time::Instant::now());
                 }
@@ -2021,11 +2028,8 @@ impl eframe::App for KotoriApp {
             // 共有中の相手ごとに画面を表示する（同時共有でも並んで見える）。
             // 共有状態が届く前に来たフレームは、状態が届くまで出さない。
             let mut shown_screen = false;
-            for (peer_id, texture) in &self.remote_textures {
-                let Some(peer) = self.peers.get(peer_id) else {
-                    continue;
-                };
-                if !peer.sharing {
+            for peer in self.peers.values() {
+                if !peer.sharing && !self.ever_shared.contains(&peer.peer_id) {
                     continue;
                 }
                 if !shown_screen {
@@ -2033,10 +2037,31 @@ impl eframe::App for KotoriApp {
                     shown_screen = true;
                 }
                 ui.label(format!("🖥 {} の画面", peer.display_name));
-                let size = texture.size_vec2();
-                let max_w = ui.available_width();
-                let scale = (max_w / size.x).clamp(0.0, 1.0);
-                ui.image((texture.id(), size * scale));
+                let fresh = self
+                    .remote_frame_at
+                    .get(&peer.peer_id)
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
+                if peer.sharing && fresh {
+                    if let Some(texture) = self.remote_textures.get(&peer.peer_id) {
+                        let size = texture.size_vec2();
+                        let max_w = ui.available_width();
+                        let scale = (max_w / size.x).clamp(0.0, 1.0);
+                        ui.image((texture.id(), size * scale));
+                        continue;
+                    }
+                }
+                // 共有停止・映像が来ていない時は残像ではなく NO INPUT SIGNAL
+                let w = ui.available_width().max(160.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(w, w * 9.0 / 16.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, 8.0, egui::Color32::from_rgb(17, 17, 17));
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "NO INPUT SIGNAL",
+                    egui::FontId::proportional(24.0),
+                    egui::Color32::from_rgb(250, 246, 238),
+                );
             }
 
             ui.separator();

@@ -29,8 +29,10 @@
   ul#peers li{padding:8px 12px;border:1px solid var(--line);border-radius:10px;margin:6px 0;background:#fff}
   li.speaking{outline:2px solid var(--green)}
   .videos{display:grid;grid-template-columns:1fr;gap:12px}
-  figure{margin:0}
-  video{width:100%;background:#222;border-radius:12px;aspect-ratio:16/9;object-fit:contain}
+  figure{margin:0;position:relative}
+  video{width:100%;background:#111;border-radius:12px;aspect-ratio:16/9;object-fit:contain;display:block}
+  .noSignal{position:absolute;inset:0 0 24px;display:flex;align-items:center;justify-content:center;background:#111;color:#FAF6EE;border-radius:12px;font-weight:700;letter-spacing:3px;font-size:clamp(16px,4vw,28px)}
+  .noSignal.hidden{display:none}
   figcaption{font-size:14px;color:var(--brown)}
   .small{font-size:13px;color:var(--brown)}
   .hidden{display:none}
@@ -398,11 +400,18 @@ function startMeter(stream,el){
   const an=analyserFor(stream);
   (function loop(){el.style.width=Math.min(100,levelOf(an)*300)+"%";requestAnimationFrame(loop);})();
 }
-setInterval(()=>{ // 発話表示
+setInterval(()=>{ // 発話表示＋NO INPUT SIGNAL判定
   for(const p of state.peers.values()){
     if(p.li)p.li.classList.toggle("speaking",!p.info.muted&&levelOf(p.analyser)>0.03);
+    if(p.videoEl&&p.noSignal){
+      const v=p.videoEl;
+      if(v.currentTime!==p.lastVideoTime){p.lastVideoTime=v.currentTime;p.lastFrameAt=Date.now();}
+      const live=p.info.sharing&&p.videoTrack&&p.videoTrack.readyState==="live"
+        &&!p.videoTrack.muted&&v.readyState>=2&&Date.now()-p.lastFrameAt<2000;
+      p.noSignal.classList.toggle("hidden",!!live);
+    }
   }
-},150);
+},250);
 
 function renderPeers(){
   const ul=$("peers"); ul.innerHTML="";
@@ -435,7 +444,20 @@ async function createPeer(info){
       kind:"ice_candidate",candidate:ev.candidate.candidate,
       sdp_mid:ev.candidate.sdpMid,sdp_mline_index:ev.candidate.sdpMLineIndex});
   };
+  // 相手が入ったら画面枠を先に作り、映像が来るまで NO INPUT SIGNAL
+  peer.figure=document.createElement("figure");
+  peer.videoEl=document.createElement("video");
+  peer.videoEl.autoplay=true; peer.videoEl.playsInline=true; peer.videoEl.muted=true;
+  peer.noSignal=document.createElement("div");
+  peer.noSignal.className="noSignal"; peer.noSignal.textContent="NO INPUT SIGNAL";
+  const cap=document.createElement("figcaption");
+  cap.textContent=info.display_name+" の画面";
+  peer.figure.append(peer.videoEl,peer.noSignal,cap);
+  $("videos").appendChild(peer.figure);
+  peer.lastVideoTime=-1; peer.lastFrameAt=0;
   pc.ontrack=ev=>{
+    try{ev.receiver.playoutDelayHint=0;}catch{}
+    try{ev.receiver.jitterBufferTarget=0;}catch{}
     const stream=ev.streams[0]||new MediaStream([ev.track]);
     if(ev.track.kind==="audio"){
       if(!peer.audioEl){peer.audioEl=new Audio();peer.audioEl.autoplay=true;}
@@ -443,15 +465,7 @@ async function createPeer(info){
       peer.audioEl.play().catch(()=>{});
       try{peer.analyser=analyserFor(stream);}catch{}
     }else{
-      if(!peer.figure){
-        peer.figure=document.createElement("figure");
-        peer.videoEl=document.createElement("video");
-        peer.videoEl.autoplay=true; peer.videoEl.playsInline=true; peer.videoEl.muted=true;
-        const cap=document.createElement("figcaption");
-        cap.textContent=info.display_name+" の画面";
-        peer.figure.append(peer.videoEl,cap);
-        $("videos").appendChild(peer.figure);
-      }
+      peer.videoTrack=ev.track;
       peer.videoEl.srcObject=stream;
       peer.videoEl.play().catch(()=>{});
     }
