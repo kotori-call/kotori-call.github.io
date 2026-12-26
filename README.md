@@ -105,10 +105,12 @@ WebRTC で直接届きます。注意:
 
 公開方法の例:
 
-- **GitHub Pages**: リポジトリの Settings → Pages → Source を
-  「Deploy from a branch」、Branch を `main` / `/ (root)` にすると
-  `https://aodayo1135.github.io/kotori-call/web/` で開けます
-  （この設定はリポジトリ所有者の手作業です）
+- **GitHub Pages（推奨・友達に渡すURL）**: リポジトリ所有者が1回だけ
+  Settings → Pages → Build and deployment の Source を
+  「Deploy from a branch」、Branch を `main` / `/ (root)` にして Save。
+  数分後 `https://aodayo1135.github.io/kotori-call/` で開けます
+  （ルートの `index.html` が `web/` へ転送し、招待リンクの
+  `?code=…` も引き継ぎます）。以降は `main` へのpushで自動更新されます
 - ローカル確認: `python3 -m http.server -d web 8000` で
   `http://localhost:8000/`（localhostはマイク権限OK）
 
