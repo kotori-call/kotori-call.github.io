@@ -693,12 +693,15 @@ async fn run_actor(
                                     ..Default::default()
                                 };
                                 for peer in peers.values_mut() {
-                                    if let Err(e) = peer.audio_track.write_sample(&sample).await {
+                                    match peer.audio_track.write_sample(&sample).await {
+                                        Ok(()) => peer.write_error_reported = false,
+                                        Err(e) => {
                                         if !peer.write_error_reported {
                                             peer.write_error_reported = true;
                                             let _ = events.try_send(CallEvent::Error(format!(
                                                 "音声送信エラー: {e}"
                                             )));
+                                        }
                                         }
                                     }
                                 }
@@ -821,10 +824,14 @@ async fn send_screen_frame(
                 ..Default::default()
             };
             for peer in peers.values_mut() {
-                if let Err(e) = peer.video_track.write_sample(&sample).await {
-                    if !peer.write_error_reported {
-                        peer.write_error_reported = true;
-                        let _ = events.try_send(CallEvent::Error(format!("画面送信エラー: {e}")));
+                match peer.video_track.write_sample(&sample).await {
+                    Ok(()) => peer.write_error_reported = false,
+                    Err(e) => {
+                        if !peer.write_error_reported {
+                            peer.write_error_reported = true;
+                            let _ =
+                                events.try_send(CallEvent::Error(format!("画面送信エラー: {e}")));
+                        }
                     }
                 }
             }

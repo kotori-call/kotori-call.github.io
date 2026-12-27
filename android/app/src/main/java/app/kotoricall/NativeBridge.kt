@@ -14,10 +14,10 @@ object NativeBridge {
     }
 
     /** JNI疎通確認用。例: "kotori-core 1.0.0-beta.3" */
-    external fun version(): String
+    external fun version(): String?
 
     /** 「部屋を作る」用のランダムなルームコード（紛らわしい文字なし・6文字）。 */
-    external fun generateRoomCode(): String
+    external fun generateRoomCode(): String?
 
     /**
      * 部屋へ入る。接続完了までブロックする（最大15秒）ので、
@@ -41,10 +41,10 @@ object NativeBridge {
     external fun sendScreenFrame(rgba: ByteArray, width: Int, height: Int)
 
     /** 再生用PCM（48kHz モノラル）を取り出す。無ければ空配列。 */
-    external fun pollAudioPcm(): ShortArray
+    external fun pollAudioPcm(): ShortArray?
 
     /** 参加者・接続状態の表示用文字列。 */
-    external fun statusText(): String
+    external fun statusText(): String?
 
     /** Rust側で入室中か。サーバー切断時にUIを未接続へ戻す同期用。 */
     external fun isJoined(): Boolean

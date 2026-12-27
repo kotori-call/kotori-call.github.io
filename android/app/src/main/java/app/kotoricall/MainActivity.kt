@@ -237,8 +237,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         nativeOk = try {
-            NativeBridge.version()
-            true
+            NativeBridge.version() != null
         } catch (e: Throwable) {
             // .so 未同梱/読込失敗。原因が見えるようエラーも表示する
             nativeError = e.message ?: e.javaClass.simpleName
@@ -940,7 +939,7 @@ class MainActivity : Activity() {
         }
         // ルームコード入力で招待コピーの有効/無効が追従するよう毎回更新する
         updateButtons()
-        val statusText = NativeBridge.statusText()
+        val statusText = NativeBridge.statusText() ?: ""
         if (joined) {
             // 参加者の変化（入室・退出）通知と接続状態の要約。
             val peers = parsePeers(statusText)
@@ -1091,6 +1090,11 @@ class MainActivity : Activity() {
         pendingRestoreLabel = roomCodeLabel.text.toString()
         serverInput.setText(PUBLIC_SIGNALING_URL)
         val code = NativeBridge.generateRoomCode()
+        if (code.isNullOrEmpty()) {
+            localMessage.text = "⚠ ルームコードを作れなかったよ。もう一度試してね"
+            restorePendingInvite()
+            return
+        }
         roomInput.setText(code)
         // コード表示・招待文コピーは入室成功後にする。先に見せると
         // 入室失敗時に使えない招待を送ってしまう。
@@ -1770,7 +1774,7 @@ class MainActivity : Activity() {
                     appliedVolume = playbackVolume
                     track.setVolume(appliedVolume)
                 }
-                val pcm = NativeBridge.pollAudioPcm()
+                val pcm = NativeBridge.pollAudioPcm() ?: ShortArray(0)
                 if (pcm.isEmpty()) {
                     Thread.sleep(10)
                 } else {

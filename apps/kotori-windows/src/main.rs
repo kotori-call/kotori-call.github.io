@@ -495,8 +495,9 @@ const NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(6);
 /// 実際にマイクが止まっているか。Vキー（プッシュトゥトーク）を
 /// 押してる間はミュート中でも話せて、離すと元のミュート状態へ戻る。
 /// ミュート解除中はVキーの有無で変わらない（競合しない）。
-fn effective_muted(base_muted: bool, ptt_held: bool) -> bool {
-    base_muted && !ptt_held
+fn effective_muted(base_muted: bool, ptt_held: bool, mic_ok: bool) -> bool {
+    // マイクが使えない（聞く専門）時も相手にはミュートとして伝える。
+    !mic_ok || (base_muted && !ptt_held)
 }
 
 /// 相手画面ズームの倍率範囲（1倍＝全体表示、最大5倍）。
@@ -865,7 +866,9 @@ fn mic_guidance(error: &str) -> String {
 
 /// 表示名を決める。空欄ならブラウザ版と同じ「テスト」で入室する。
 fn validate_display_name(raw: &str) -> Option<String> {
-    let name = raw.trim();
+    // 制御文字（NUL・改行等）はプロトコル側と同じく除去する。
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let name = cleaned.trim();
     if name.is_empty() {
         Some("テスト".to_string())
     } else if name.chars().count() > 32 {
@@ -1347,7 +1350,7 @@ fn spawn_call_thread(
 impl KotoriApp {
     /// 実際にマイクが止まっているか（ミュート＋プッシュトゥトーク込み）。
     fn effective_muted(&self) -> bool {
-        effective_muted(self.muted, self.ptt_held)
+        effective_muted(self.muted, self.ptt_held, self.mic_ok)
     }
 
     /// 実効ミュート状態を通話スレッドへ送る。
@@ -1861,6 +1864,7 @@ impl KotoriApp {
     /// 音声状態を表示へ反映する（初回・デバイス切替・復帰で共通）。
     #[cfg_attr(not(feature = "audio"), allow(dead_code))]
     fn apply_audio_status(&mut self, status: audio::AudioStatus) {
+        let prev_mic_ok = self.mic_ok;
         if let Some(error) = &status.input_error {
             self.mic_ok = false;
             self.mic_status = Some(mic_guidance(error));
@@ -1879,6 +1883,10 @@ impl KotoriApp {
             });
         }
         self.audio_status_cache = Some(status);
+        // マイク消失・復帰を presence（🔇表示）へ即反映する。
+        if self.mic_ok != prev_mic_ok {
+            self.sync_muted();
+        }
     }
 
     /// デバイス切替・消失・復帰を定期的に確認し、表示を追従させる。
@@ -2513,7 +2521,7 @@ impl eframe::App for KotoriApp {
                 }
                 if self.ptt_held && self.muted {
                     label.push_str(" 🎙 Vで話し中");
-                } else if self.muted {
+                } else if self.effective_muted() {
                     label.push_str(" 🔇");
                 }
                 if self.sharing {
@@ -3056,11 +3064,14 @@ mod tests {
     #[test]
     fn effective_muted_ptt_only_overrides_mute_while_held() {
         // ミュート中: Vを押してる間だけ話せる
-        assert!(effective_muted(true, false));
-        assert!(!effective_muted(true, true));
+        assert!(effective_muted(true, false, true));
+        assert!(!effective_muted(true, true, true));
         // ミュート解除中: Vの有無で変わらない
-        assert!(!effective_muted(false, false));
-        assert!(!effective_muted(false, true));
+        assert!(!effective_muted(false, false, true));
+        assert!(!effective_muted(false, true, true));
+        // マイクが使えない間は V を押しても聞く専門（🔇）のまま
+        assert!(effective_muted(false, false, false));
+        assert!(effective_muted(true, true, false));
     }
 
     #[test]

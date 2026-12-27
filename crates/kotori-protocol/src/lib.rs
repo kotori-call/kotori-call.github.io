@@ -666,8 +666,11 @@ fn percent_decode(raw: &str) -> String {
 }
 
 /// 表示名の検証（前後空白を除いて 1〜32 文字）。
+/// 制御文字（NUL・改行等）は除去する。貼り付けで混入すると
+/// 参加者表示が空白化したり、改行で参加者行を偽装できてしまうため。
 pub fn validate_display_name(raw: &str) -> Result<String, ProtocolError> {
-    let name = raw.trim();
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let name = cleaned.trim();
     if name.is_empty() || name.chars().count() > 32 {
         return Err(ProtocolError::InvalidDisplayName);
     }
@@ -893,5 +896,8 @@ mod tests {
         assert_eq!(validate_display_name("  あお ").unwrap(), "あお");
         assert!(validate_display_name("   ").is_err());
         assert!(validate_display_name(&"あ".repeat(33)).is_err());
+        // 制御文字は除去される（参加者表示の空白化・行偽装防止）
+        assert_eq!(validate_display_name("あ\0お\n").unwrap(), "あお");
+        assert!(validate_display_name("\0\n").is_err());
     }
 }

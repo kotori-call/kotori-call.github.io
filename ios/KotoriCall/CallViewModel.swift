@@ -101,7 +101,7 @@ final class CallViewModel: ObservableObject {
         guard !isInRoom, !isConnecting, !isLeaving else { return }
         let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = trimmedName.isEmpty ? "テスト" : trimmedName
-        guard name.count <= 32 else {
+        guard name.unicodeScalars.count <= 32 else {
             message = "⚠ 表示名は1〜32文字で入れてね（空欄なら「テスト」になるよ）"
             if createdRoom { restorePendingInvite() }
             return
@@ -329,15 +329,18 @@ final class CallViewModel: ObservableObject {
             message = "音声を開始できませんでした: \(error.localizedDescription)"
         }
         // 参加者・発話表示と切断検知（0.5秒間隔）。
-        statusTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) {
-            [weak self] _ in
+        // スクロール中も止まらないよう .common モードで登録する。
+        let status = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshStatus() }
         }
-        // 相手の画面（共有されていれば）を取り出す（0.1秒間隔）。
-        videoTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) {
-            [weak self] _ in
+        RunLoop.main.add(status, forMode: .common)
+        statusTimer = status
+        // 相手の画面（共有されていれば）を取り出す（約30fps）。
+        let video = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refreshVideo() }
         }
+        RunLoop.main.add(video, forMode: .common)
+        videoTimer = video
     }
 
     private func stopAudioAndTimers() {
