@@ -22,6 +22,17 @@ final class CallViewModel: ObservableObject {
     /// NO INPUT SIGNAL 表示の要否（Rust 側判定。未共有時は false）。
     @Published private(set) var showNoInput = false
     @Published var message: String?
+    /// 入室・退出の通知（直近1件）。無ければ nil。
+    @Published private(set) var notice: String?
+    /// 接続状態の要約（接続済／接続中の人数。遅延計測は無いので出さない）。
+    @Published private(set) var connectionSummary = ""
+    /// 全体音量 0.0〜1.0。変更で即 AudioEngine へ反映し、次回起動でも保持。
+    @Published var volume: Double = 1.0 {
+        didSet {
+            audio.setVolume(Float(volume))
+            UserDefaults.standard.set(volume, forKey: "playbackVolume")
+        }
+    }
     /// マイク許可が拒否されている（設定アプリへの案内ボタンを出す）。
     @Published private(set) var micPermissionDenied = false
 
@@ -37,6 +48,9 @@ final class CallViewModel: ObservableObject {
     /// 部屋作成失敗時に戻す前の招待情報（失敗で前の招待を消さない）。
     private var pendingRestoreServer: String?
     private var pendingRestoreCode: String?
+    /// 前回確認した相手の表示名一覧。nil は基準未取得
+    /// （入室直後の既存参加者を入室通知にしない）。
+    private var knownPeers: [String]?
 
     init() {
         // 過去に保存された表示名が残っていても初期表示されないよう消す。
@@ -45,6 +59,11 @@ final class CallViewModel: ObservableObject {
         // 旧設定でも、部屋を作る時は公開ブローカーへ切り替える。
         serverURL = UserDefaults.standard.string(forKey: "serverURL")
             ?? Self.publicSignalingURL
+        // 全体音量を復元する（init 中は didSet が呼ばれないので明示反映）。
+        if let saved = UserDefaults.standard.object(forKey: "playbackVolume") as? Double {
+            volume = min(max(saved, 0), 1)
+        }
+        audio.setVolume(Float(volume))
     }
 
     /// ログイン不要モードの公開ブローカー（kotori-protocol と同じ値）。
@@ -160,6 +179,11 @@ final class CallViewModel: ObservableObject {
                     // ミュート状態は再入室でも保持する。
                     NativeBridge.setMuted(self.isMuted)
                     self.statusText = NativeBridge.statusText
+                    // 入室時点の参加者を基準にし、以降の増減だけ通知する。
+                    self.knownPeers = nil
+                    self.notice = nil
+                    self.connectionSummary = self.summarizeConnection(
+                        self.parsePeers(self.statusText))
                     self.startAudioAndTimers()
                 } else {
                     self.statusText = NativeBridge.statusText
@@ -187,6 +211,9 @@ final class CallViewModel: ObservableObject {
         remoteImage = nil
         showNoInput = false
         lastVideoEpoch = nil
+        knownPeers = nil
+        notice = nil
+        connectionSummary = ""
         // 退出完了までは「退出中…」を表示し、入室ボタンを止める。
         // 先に再入室できると、遅れて終わる退出処理（Rust 側の
         // teardown）が新しい通話を切ってしまうため。
@@ -321,8 +348,75 @@ final class CallViewModel: ObservableObject {
         audio.stop()
     }
 
+    /// 入室・退出の通知を閉じる。
+    func dismissNotice() {
+        notice = nil
+    }
+
+    /// Rust の statusText から相手一覧を取り出す。
+    /// 相手の行は必ず「名前・接続済」か「名前・接続中…」を含む
+    /// （発話中は先頭に 🟢 と名前の後に ・🎙話してます が付く）。
+    /// 自分の行・入室待ち・エラー行には付かないので、それで見分ける。
+    private func parsePeers(_ text: String) -> [(name: String, connected: Bool)] {
+        var peers: [(name: String, connected: Bool)] = []
+        for line in text.split(separator: "\n") {
+            let connectedRange = line.range(of: "・接続済")
+            let connectingRange = line.range(of: "・接続中…")
+            guard let range = connectedRange ?? connectingRange else { continue }
+            var name = String(line[..<range.lowerBound])
+            if name.hasPrefix("🟢 ") { name = String(name.dropFirst(2)) }
+            if name.hasSuffix("・🎙話してます") {
+                name = String(name.dropLast("・🎙話してます".count))
+            }
+            if !name.isEmpty {
+                peers.append((name: name, connected: connectedRange != nil))
+            }
+        }
+        return peers
+    }
+
+    /// 前回との参加者の差分を入室・退出として通知する。
+    /// 同名の人が複数いても人数の増減で判定できるよう多重集合で比べる。
+    private func checkPeerChanges(_ peers: [(name: String, connected: Bool)]) {
+        let names = peers.map { $0.name }
+        let known = knownPeers
+        knownPeers = names
+        guard let known else { return }  // 初回は基準取得だけ
+        var remaining = known
+        var joinedNames: [String] = []
+        for name in names {
+            if let index = remaining.firstIndex(of: name) {
+                remaining.remove(at: index)
+            } else {
+                joinedNames.append(name)
+            }
+        }
+        let leftNames = remaining
+        guard !joinedNames.isEmpty || !leftNames.isEmpty else { return }
+        var messages: [String] = []
+        messages += joinedNames.map { "\($0)さんが入室しました" }
+        messages += leftNames.map { "\($0)さんが退出しました" }
+        notice = "🔔 " + messages.joined(separator: "、")
+    }
+
+    /// 接続状態の要約。Rust 側に遅延（RTT）等の計測値は無いので、
+    /// 既存の「接続済／接続中…」から出せる範囲だけを正直に出す。
+    private func summarizeConnection(_ peers: [(name: String, connected: Bool)]) -> String {
+        if peers.isEmpty { return "接続: 相手の入室待ち" }
+        let connected = peers.filter { $0.connected }.count
+        if connected == peers.count {
+            return "接続: 🟢 全員接続済（\(peers.count)人）"
+        }
+        return "接続: 🟡 接続中…（\(connected)/\(peers.count)人が接続済）"
+    }
+
     private func refreshStatus() {
         statusText = NativeBridge.statusText
+        if isInRoom {
+            let peers = parsePeers(statusText)
+            checkPeerChanges(peers)
+            connectionSummary = summarizeConnection(peers)
+        }
         // サーバー側で切断されていたら未接続表示へ戻す。
         if isInRoom && !NativeBridge.isJoined {
             stopAudioAndTimers()
@@ -331,6 +425,9 @@ final class CallViewModel: ObservableObject {
             remoteImage = nil
             showNoInput = false
             lastVideoEpoch = nil
+            knownPeers = nil
+            notice = nil
+            connectionSummary = ""
         }
     }
 

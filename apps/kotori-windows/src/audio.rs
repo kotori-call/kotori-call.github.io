@@ -8,6 +8,7 @@
 //! デバイス変更で、再起動なしに音声が復帰する。
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 
@@ -64,6 +65,39 @@ pub type PlaybackBuffer = Arc<Mutex<VecDeque<i16>>>;
 
 pub fn new_playback_buffer() -> PlaybackBuffer {
     Arc::new(Mutex::new(VecDeque::new()))
+}
+
+/// 全体音量の上限（％）。100％が等倍で、少しだけ大きくできる。
+pub const PLAYBACK_GAIN_MAX_PERCENT: u32 = 150;
+/// 全体音量の初期値（％）。
+pub const PLAYBACK_GAIN_DEFAULT_PERCENT: u32 = 100;
+
+/// 再生ゲイン（％）。UIスライダーと再生コールバックで共有し、
+/// 変更がバッファ済みの音にもすぐ効くよう再生時に適用する。
+pub type PlaybackGain = Arc<AtomicU32>;
+
+pub fn new_playback_gain() -> PlaybackGain {
+    Arc::new(AtomicU32::new(PLAYBACK_GAIN_DEFAULT_PERCENT))
+}
+
+/// 全体音量を設定する（0〜150％に丸める）。
+pub fn set_playback_gain_percent(gain: &PlaybackGain, percent: u32) {
+    gain.store(
+        percent.min(PLAYBACK_GAIN_MAX_PERCENT),
+        AtomicOrdering::SeqCst,
+    );
+}
+
+pub fn playback_gain_percent(gain: &PlaybackGain) -> u32 {
+    gain.load(AtomicOrdering::SeqCst)
+        .min(PLAYBACK_GAIN_MAX_PERCENT)
+}
+
+/// PCM 1サンプルへゲインを適用する。150％でも i16 の範囲で
+/// クリップし、符号が反転するような溢れは起こさない。
+pub fn apply_gain(sample: i16, percent: u32) -> i16 {
+    let percent = percent.min(PLAYBACK_GAIN_MAX_PERCENT) as i32;
+    ((sample as i32 * percent) / 100).clamp(i16::MIN as i32, i16::MAX as i32) as i16
 }
 
 pub fn push_playback(buffer: &PlaybackBuffer, pcm: &[i16]) {
@@ -192,13 +226,14 @@ mod device {
         tx: SyncSender<(u64, Vec<i16>)>,
         epoch: Arc<AtomicU64>,
         playback: PlaybackBuffer,
+        playback_gain: PlaybackGain,
     ) -> AudioIo {
         let status = Arc::new(Mutex::new(AudioStatus::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let supervisor = {
             let status = status.clone();
             let stop = stop.clone();
-            std::thread::spawn(move || supervise(tx, epoch, playback, status, stop))
+            std::thread::spawn(move || supervise(tx, epoch, playback, playback_gain, status, stop))
         };
         // 初回の開通結果を UI がすぐ表示できるよう、少しだけ待つ。
         // 監視スレッドの初回試行はポーリング待ちなしで即行われる。
@@ -281,6 +316,7 @@ mod device {
         tx: SyncSender<(u64, Vec<i16>)>,
         epoch: Arc<AtomicU64>,
         playback: PlaybackBuffer,
+        playback_gain: PlaybackGain,
         status: Arc<Mutex<AudioStatus>>,
         stop: Arc<AtomicBool>,
     ) {
@@ -292,7 +328,14 @@ mod device {
         while !stop.load(Ordering::SeqCst) {
             let host = cpal::default_host();
             supervise_input(&host, &tx, &epoch, &status, &mut input, &mut input_retry);
-            supervise_output(&host, &playback, &status, &mut output, &mut output_retry);
+            supervise_output(
+                &host,
+                &playback,
+                &playback_gain,
+                &status,
+                &mut output,
+                &mut output_retry,
+            );
             // 停止要求に素早く応えるよう細かく寝る。
             for _ in 0..10 {
                 if stop.load(Ordering::SeqCst) {
@@ -377,6 +420,7 @@ mod device {
     fn supervise_output(
         host: &cpal::Host,
         playback: &PlaybackBuffer,
+        playback_gain: &PlaybackGain,
         status: &Arc<Mutex<AudioStatus>>,
         opened: &mut Option<OpenStream>,
         retry: &mut Option<(DeviceIdentity, Instant)>,
@@ -413,7 +457,7 @@ mod device {
                     return;
                 }
                 *opened = None;
-                match start_output(host, playback.clone()) {
+                match start_output(host, playback.clone(), playback_gain.clone()) {
                     Ok(stream) => {
                         *retry = None;
                         set_status(status, |s| {
@@ -512,7 +556,11 @@ mod device {
         })
     }
 
-    fn start_output(host: &cpal::Host, playback: PlaybackBuffer) -> Result<OpenStream, String> {
+    fn start_output(
+        host: &cpal::Host,
+        playback: PlaybackBuffer,
+        playback_gain: PlaybackGain,
+    ) -> Result<OpenStream, String> {
         let device = host
             .default_output_device()
             .ok_or("スピーカーが見つかりません")?;
@@ -525,13 +573,15 @@ mod device {
         macro_rules! build {
             ($t:ty) => {{
                 let playback = playback.clone();
+                let playback_gain = playback_gain.clone();
                 let errored_flag = errored.clone();
                 let mut pos = 0.0f64;
                 let step = 48_000.0 / rate as f64;
                 device.build_output_stream(
                     &stream_config,
                     move |data: &mut [$t], _| {
-                        fill(data, channels, &playback, &mut pos, step, |s| {
+                        let gain = playback_gain_percent(&playback_gain);
+                        fill(data, channels, &playback, gain, &mut pos, step, |s| {
                             <$t as cpal::Sample>::from_sample(s)
                         });
                     },
@@ -569,6 +619,7 @@ mod device {
         data: &mut [T],
         channels: usize,
         playback: &PlaybackBuffer,
+        gain_percent: u32,
         pos: &mut f64,
         step: f64,
         convert: impl Fn(i16) -> T,
@@ -576,7 +627,11 @@ mod device {
         let Ok(mut buf) = playback.lock() else { return };
         for frame in data.chunks_mut(channels.max(1)) {
             let idx = *pos as usize;
-            let sample = if idx < buf.len() { buf[idx] } else { 0 };
+            let sample = if idx < buf.len() {
+                apply_gain(buf[idx], gain_percent)
+            } else {
+                0
+            };
             for out in frame.iter_mut() {
                 *out = convert(sample);
             }
@@ -657,6 +712,21 @@ mod tests {
         assert!(try_send_drop(&tx, vec![4]));
         drop(rx);
         assert!(!try_send_drop(&tx, vec![5]));
+    }
+
+    #[test]
+    fn apply_gain_scales_and_clips_without_wrapping() {
+        assert_eq!(apply_gain(10_000, 100), 10_000);
+        assert_eq!(apply_gain(10_000, 50), 5_000);
+        assert_eq!(apply_gain(10_000, 0), 0);
+        assert_eq!(apply_gain(30_000, 150), i16::MAX);
+        assert_eq!(apply_gain(-30_000, 150), i16::MIN);
+        // 上限を超える指定も150％として扱う
+        assert_eq!(apply_gain(10_000, 999), 15_000);
+        let gain = new_playback_gain();
+        assert_eq!(playback_gain_percent(&gain), 100);
+        set_playback_gain_percent(&gain, 999);
+        assert_eq!(playback_gain_percent(&gain), PLAYBACK_GAIN_MAX_PERCENT);
     }
 
     #[test]

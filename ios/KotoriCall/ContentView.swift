@@ -3,6 +3,8 @@ import UIKit
 
 struct ContentView: View {
     @StateObject private var model = CallViewModel()
+    /// 相手画面の全画面表示（fullScreenCover）中か。
+    @State private var showFullscreen = false
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
 
@@ -15,6 +17,9 @@ struct ContentView: View {
                     // お知らせはスクロールしなくても見えるよう最上部に出す。
                     if model.message != nil || model.micPermissionDenied {
                         messageBanner
+                    }
+                    if let notice = model.notice {
+                        noticeBanner(notice)
                     }
                     if model.isInRoom {
                         roomCard
@@ -36,6 +41,9 @@ struct ContentView: View {
             }
         }
         .foregroundColor(KotoriTheme.ink)
+        .fullScreenCover(isPresented: $showFullscreen) {
+            fullscreenRemote
+        }
         .onChange(of: scenePhase) { newPhase in
             // 設定アプリでマイクを許可して戻ったら案内を消す。
             if newPhase == .active {
@@ -48,7 +56,7 @@ struct ContentView: View {
 
     private var header: some View {
         VStack(spacing: 4) {
-            Text("🐦 Kotori Call v1.0.0-beta.2")
+            Text("🐦 Kotori Call v1.0.0-beta.3")
                 .font(.largeTitle.bold())
             Text("友達と話すための、小さな通話アプリ")
                 .font(.subheadline)
@@ -80,6 +88,67 @@ struct ContentView: View {
                 }
             }
             .frame(maxWidth: .infinity)
+        }
+    }
+
+    /// 入室・退出の通知。次の変化まで残り、✕で閉じられる。
+    private func noticeBanner(_ notice: String) -> some View {
+        card {
+            HStack(spacing: 8) {
+                Text(notice)
+                    .font(.footnote.bold())
+                    .foregroundColor(KotoriTheme.leaf)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    model.dismissNotice()
+                } label: {
+                    Text("✕")
+                        .font(.footnote.bold())
+                }
+                .accessibilityLabel("通知を閉じる")
+            }
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    /// 相手画面の全画面表示。映像はライブ更新され、ズーム
+    /// （ピンチ/ドラッグ/ダブルタップ）もそのまま使える。
+    /// ズーム状態は全画面側で等倍から始まる（通常表示とは別管理）。
+    private var fullscreenRemote: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            if let image = model.remoteImage {
+                ZoomableRemoteImage(image: image)
+                    .padding(.vertical, 8)
+            } else {
+                Text(model.showNoInput ? "NO INPUT SIGNAL" : "相手の画面はまだ来ていません")
+                    .font(.title3.bold())
+                    .foregroundColor(Color(red: 0.98, green: 0.96, blue: 0.93))
+                    .multilineTextAlignment(.center)
+                    .padding()
+            }
+            VStack {
+                HStack {
+                    Spacer()
+                    Button {
+                        showFullscreen = false
+                    } label: {
+                        Text("✕ 全画面を閉じる")
+                            .font(.body.bold())
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(Color.white.opacity(0.25))
+                            .cornerRadius(12)
+                    }
+                }
+                Spacer()
+            }
+            .padding()
+        }
+        // 退出・切断したら全画面も閉じる（映す相手がいなくなるため）。
+        .onChange(of: model.isInRoom) { inRoom in
+            if !inRoom { showFullscreen = false }
         }
     }
 
@@ -186,6 +255,11 @@ struct ContentView: View {
                     Text(String(line))
                         .font(.body)
                 }
+                if !model.connectionSummary.isEmpty {
+                    Text(model.connectionSummary)
+                        .font(.footnote)
+                        .foregroundColor(KotoriTheme.muted)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -194,8 +268,17 @@ struct ContentView: View {
     private func remoteScreenCard(image: UIImage?, showNoInput: Bool) -> some View {
         card {
             VStack(alignment: .leading, spacing: 8) {
-                Text("相手の画面")
-                    .font(.headline)
+                HStack {
+                    Text("相手の画面")
+                        .font(.headline)
+                    Spacer()
+                    Button {
+                        showFullscreen = true
+                    } label: {
+                        Text("⛶ 全画面")
+                            .font(.footnote.bold())
+                    }
+                }
                 if let image {
                     // 画像が毎フレーム差し替わってもズーム状態は
                     // ZoomableRemoteImage 側の @State に残る。
@@ -227,6 +310,7 @@ struct ContentView: View {
 
     private var controlsCard: some View {
         card {
+            VStack(spacing: 12) {
             HStack(spacing: 12) {
                 Button {
                     model.toggleMute()
@@ -244,6 +328,18 @@ struct ContentView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(KotoriButtonStyle(background: KotoriTheme.ink))
+            }
+            // 全体音量（相手の声ぜんぶ）。端末の音量ボタンとは別に効く。
+            HStack(spacing: 8) {
+                Text("🔊 全体音量")
+                    .font(.footnote.bold())
+                Slider(value: $model.volume, in: 0...1)
+                    .accessibilityLabel("全体音量")
+                Text("\(Int(model.volume * 100))%")
+                    .font(.footnote)
+                    .foregroundColor(KotoriTheme.muted)
+                    .frame(width: 44, alignment: .trailing)
+            }
             }
         }
     }

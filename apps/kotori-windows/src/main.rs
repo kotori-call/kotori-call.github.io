@@ -473,6 +473,13 @@ enum UiEvent {
     SelfSpeaking(bool),
     SelfLevel(f32),
     PeerSpeaking(String, bool),
+    /// 相手とWebRTC通話がつながった（peer_id）。
+    PeerConnected(String),
+    /// 自動再接続中（何回目か、何秒後に再試行するか）。
+    Reconnecting {
+        attempt: u32,
+        delay_secs: u64,
+    },
     /// 相手の画面（送信者の peer_id, 幅, 高さ, RGBA）。送信者ごとに分ける。
     RemoteVideo(String, u32, u32, Vec<u8>),
     Status(String),
@@ -480,6 +487,16 @@ enum UiEvent {
     InviteUrl(String, InviteKind),
     /// 切断。入室失敗などの理由があれば表示する（無ければ「切断しました」）。
     Disconnected(Option<String>),
+}
+
+/// 入室・退出通知を表示しておく時間。
+const NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// 実際にマイクが止まっているか。Vキー（プッシュトゥトーク）を
+/// 押してる間はミュート中でも話せて、離すと元のミュート状態へ戻る。
+/// ミュート解除中はVキーの有無で変わらない（競合しない）。
+fn effective_muted(base_muted: bool, ptt_held: bool) -> bool {
+    base_muted && !ptt_held
 }
 
 /// 相手画面ズームの倍率範囲（1倍＝全体表示、最大5倍）。
@@ -579,6 +596,19 @@ struct KotoriApp {
     tailscale_install_tx: Sender<String>,
     tailscale_install_rx: Receiver<String>,
     muted: bool,
+    /// Vキー押下中（プッシュトゥトーク）。ミュート中でも押してる間だけ話せる。
+    ptt_held: bool,
+    /// 全体音量（％、0〜150）。再生ゲインへ即反映する。
+    volume_percent: u32,
+    playback_gain: audio::PlaybackGain,
+    /// 入室・退出などの一時通知（新しい順ではなく古い順、数秒で消える）。
+    notices: Vec<(String, std::time::Instant)>,
+    /// WebRTC通話がつながっている相手（接続品質表示用）。
+    connected_peers: HashSet<String>,
+    /// 自動再接続中か（接続品質表示用）。
+    reconnecting: bool,
+    /// 全画面表示中の相手画面（peer_id）。Noneなら通常表示。
+    fullscreen_peer: Option<String>,
     sharing: bool,
     /// マイク確認結果（起動時/入室時に実際に開いて確かめる）。
     mic_status: Option<String>,
@@ -671,6 +701,13 @@ impl Default for KotoriApp {
             tailscale_install_tx,
             tailscale_install_rx,
             muted: false,
+            ptt_held: false,
+            volume_percent: audio::PLAYBACK_GAIN_DEFAULT_PERCENT,
+            playback_gain: audio::new_playback_gain(),
+            notices: Vec::new(),
+            connected_peers: HashSet::new(),
+            reconnecting: false,
+            fullscreen_peer: None,
             sharing: false,
             mic_status: None,
             mic_ok: false,
@@ -1228,9 +1265,10 @@ fn spawn_call_thread(
                                 let _ = event_tx.send(UiEvent::SelfLevel(level));
                             }
                             Some(CallEvent::Reconnecting { attempt, delay_secs }) => {
-                                let _ = event_tx.send(UiEvent::Status(format!(
-                                    "切断されました。自動で再接続します…（{attempt}回目、{delay_secs}秒後）"
-                                )));
+                                let _ = event_tx.send(UiEvent::Reconnecting {
+                                    attempt,
+                                    delay_secs,
+                                });
                             }
                             Some(CallEvent::PeerSpeaking { peer_id, speaking }) => {
                                 let _ = event_tx.send(UiEvent::PeerSpeaking(peer_id, speaking));
@@ -1254,8 +1292,8 @@ fn spawn_call_thread(
                                     }
                                 }
                             }
-                            Some(CallEvent::PeerConnected(_)) => {
-                                let _ = event_tx.send(UiEvent::Status("通話接続できました".into()));
+                            Some(CallEvent::PeerConnected(id)) => {
+                                let _ = event_tx.send(UiEvent::PeerConnected(id));
                                 // 新しくつながった相手へ静止画面も届くよう、
                                 // キーフレームを強制し、保持フレームを
                                 // 送り直させる（画面が止まっていると
@@ -1307,6 +1345,235 @@ fn spawn_call_thread(
 }
 
 impl KotoriApp {
+    /// 実際にマイクが止まっているか（ミュート＋プッシュトゥトーク込み）。
+    fn effective_muted(&self) -> bool {
+        effective_muted(self.muted, self.ptt_held)
+    }
+
+    /// 実効ミュート状態を通話スレッドへ送る。
+    fn sync_muted(&mut self) {
+        if self.effective_muted() {
+            self.self_speaking = false;
+            self.self_level = 0.0;
+        }
+        let _ = self
+            .cmd_tx
+            .send(UiCommand::SetMuted(self.effective_muted()));
+    }
+
+    /// ミュートボタン／Mキー用。Vキー押下中でも元の状態だけ切り替わる。
+    fn set_base_muted(&mut self, muted: bool) {
+        if self.muted != muted {
+            self.muted = muted;
+            self.sync_muted();
+        }
+    }
+
+    /// Vキーの押下状態を反映する。変化した時だけ通話スレッドへ送る。
+    fn set_ptt_held(&mut self, held: bool) {
+        if self.ptt_held != held {
+            self.ptt_held = held;
+            self.sync_muted();
+        }
+    }
+
+    /// 入室・退出などの一時通知を積む（古いものから最大4件）。
+    fn push_notice(&mut self, text: String) {
+        self.notices.push((text, std::time::Instant::now()));
+        if self.notices.len() > 4 {
+            let excess = self.notices.len() - 4;
+            self.notices.drain(..excess);
+        }
+    }
+
+    fn prune_notices(&mut self) {
+        self.notices
+            .retain(|(_, at)| at.elapsed() < NOTICE_DURATION);
+    }
+
+    /// 接続状態の表示文（既存イベントで分かる範囲）。
+    fn connection_label(&self) -> String {
+        if self.reconnecting {
+            "🟠 再接続中…".into()
+        } else if self.connecting {
+            "🟠 接続中…".into()
+        } else if self.joined {
+            let connected = self
+                .connected_peers
+                .iter()
+                .filter(|id| self.peers.contains_key(*id))
+                .count();
+            if self.peers.is_empty() {
+                "🟢 入室済み（相手待ち）".into()
+            } else if connected == 0 {
+                "🟠 入室済み・通話接続中…".into()
+            } else {
+                format!("🟢 通話接続済み（{connected}人）")
+            }
+        } else {
+            "⚪ 未接続".into()
+        }
+    }
+
+    /// 相手画面の全画面表示を切り替える。Noneで通常表示へ戻る。
+    fn set_fullscreen_peer(&mut self, ctx: &egui::Context, peer: Option<String>) {
+        let fullscreen = peer.is_some();
+        self.fullscreen_peer = peer;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+    }
+
+    /// Mキー（ミュート切替）・Vキー（押してる間だけ話す）・Esc（全画面解除）。
+    /// テキスト入力中や修飾キー付きでは反応しない（入力を邪魔しない）。
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let (escape, m_pressed, v_down, modified) = ctx.input(|input| {
+            let mut escape = false;
+            let mut m_pressed = false;
+            for event in &input.events {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } = event
+                {
+                    match key {
+                        egui::Key::Escape => escape = true,
+                        egui::Key::M => m_pressed = true,
+                        _ => {}
+                    }
+                }
+            }
+            (
+                escape,
+                m_pressed,
+                input.key_down(egui::Key::V),
+                input.modifiers.ctrl || input.modifiers.alt || input.modifiers.command,
+            )
+        });
+        if escape && self.fullscreen_peer.is_some() {
+            self.set_fullscreen_peer(ctx, None);
+            return;
+        }
+        if ctx.wants_keyboard_input() || modified {
+            // 入力欄へ移った等でVを押しっぱなし扱いにしない。
+            self.set_ptt_held(false);
+            return;
+        }
+        if m_pressed {
+            let muted = !self.muted;
+            self.set_base_muted(muted);
+            self.status = if muted {
+                "ミュートしました（Mキー／Vを押してる間だけ話せるよ）".into()
+            } else {
+                "ミュートを解除しました（Mキー）".into()
+            };
+        }
+        self.set_ptt_held(v_down);
+    }
+
+    /// 相手画面を `rect` いっぱいに描く（ホイールズーム・ドラッグ移動・
+    /// ダブルクリックで全体表示）。通常表示と全画面表示で共通。
+    fn draw_remote_screen(
+        &mut self,
+        ui: &mut egui::Ui,
+        peer_id: &str,
+        texture_id: egui::TextureId,
+        rect: egui::Rect,
+    ) {
+        let viewport_size = rect.size();
+        if viewport_size.min_elem() <= 0.0 {
+            return;
+        }
+        let response = ui.interact(
+            rect,
+            ui.id().with(("kotori-remote-screen", peer_id)),
+            egui::Sense::click_and_drag(),
+        );
+        let view = self.remote_views.entry(peer_id.to_string()).or_default();
+        // リサイズ・相手の解像度変更後も余白を作らない
+        view.clamp_offset();
+
+        // 画像上のホイールはズームに使う。ScrollArea はコンテンツ
+        // 描画の後で smooth_scroll_delta を読むので、ここで消費
+        // （0化）すればページ全体のスクロールと競合しない。
+        let mut wheel = 0.0;
+        let mut zoom_delta = 1.0;
+        let mut pointer = None;
+        if response.hovered() {
+            ui.ctx().input_mut(|input| {
+                wheel = if input.smooth_scroll_delta.y != 0.0 {
+                    input.smooth_scroll_delta.y
+                } else {
+                    input.smooth_scroll_delta.x
+                };
+                input.smooth_scroll_delta = egui::Vec2::ZERO;
+                // Ctrl+ホイール／ピンチは egui が zoom_delta に変換する
+                zoom_delta = input.zoom_delta();
+                pointer = input.pointer.hover_pos();
+            });
+        }
+        if response.double_clicked() {
+            view.reset();
+        } else {
+            if response.dragged_by(egui::PointerButton::Primary) {
+                view.pan_by(response.drag_delta() / viewport_size);
+            }
+            if wheel != 0.0 || zoom_delta != 1.0 {
+                if let Some(pointer) = pointer {
+                    let cursor = (pointer - rect.min) / viewport_size;
+                    let factor = (wheel * REMOTE_ZOOM_WHEEL_SPEED).exp() * zoom_delta;
+                    view.zoom_at(cursor, factor);
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        let hovered = response.hovered();
+        let cursor_icon = if response.dragged() {
+            egui::CursorIcon::Grabbing
+        } else if view.zoom > REMOTE_ZOOM_MIN {
+            egui::CursorIcon::Grab
+        } else {
+            egui::CursorIcon::ZoomIn
+        };
+        let _ = response.on_hover_cursor(cursor_icon);
+
+        // with_clip_rect は ScrollArea のクリップとも交差するので、
+        // スクロールで半分隠れた時も枠の外へはみ出さない
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(17, 17, 17));
+        painter.image(
+            texture_id,
+            view.image_rect(rect),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        if hovered || view.zoom > REMOTE_ZOOM_MIN {
+            let badge = if view.zoom > REMOTE_ZOOM_MIN {
+                format!(
+                    "{:.1}x ・ ドラッグで移動 ・ ダブルクリックで戻す",
+                    view.zoom
+                )
+            } else {
+                "ホイールで拡大".to_string()
+            };
+            let galley = painter.layout_no_wrap(
+                badge,
+                egui::FontId::proportional(13.0),
+                egui::Color32::from_rgb(250, 246, 238),
+            );
+            let badge_rect = egui::Rect::from_min_size(
+                rect.min + egui::vec2(8.0, 8.0),
+                galley.size() + egui::vec2(16.0, 8.0),
+            );
+            painter.rect_filled(badge_rect, 6.0, egui::Color32::from_black_alpha(160));
+            painter.galley(
+                badge_rect.min + egui::vec2(8.0, 4.0),
+                galley,
+                egui::Color32::WHITE,
+            );
+        }
+    }
+
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.event_rx.try_recv() {
             match event {
@@ -1317,7 +1584,9 @@ impl KotoriApp {
                     // 新しいセッション（既定はミュート解除）へ状態を合わせる。
                     // 合わせないと UI はミュート表示なのに声が相手へ届く。
                     // マイクゲートを開くより先に送って順序を保証する。
-                    if self.muted {
+                    self.reconnecting = false;
+                    self.connected_peers.clear();
+                    if self.effective_muted() {
                         let _ = self.cmd_tx.send(UiCommand::SetMuted(true));
                     }
                     // 新しい世代を発行して通話スレッドへ伝えてからゲートを開く。
@@ -1337,13 +1606,21 @@ impl KotoriApp {
                     self.ever_shared.clear();
                     self.last_remote_frame_at = None;
                     self.status = format!("部屋 {} に入室しました", self.room_code);
+                    let notice = self.status.clone();
+                    self.push_notice(format!("🐦 {notice}"));
                     self.start_audio();
                 }
                 UiEvent::PeerJoined(peer) => {
                     self.status = format!("{} が入室しました", peer.display_name);
+                    let notice = self.status.clone();
+                    self.push_notice(format!("🐦 {notice}"));
                     self.peers.insert(peer.peer_id.clone(), peer);
                 }
                 UiEvent::PeerLeft(id) => {
+                    self.connected_peers.remove(&id);
+                    if self.fullscreen_peer.as_deref() == Some(id.as_str()) {
+                        self.set_fullscreen_peer(ctx, None);
+                    }
                     self.speaking_peers.remove(&id);
                     self.remote_textures.remove(&id);
                     self.remote_views.remove(&id);
@@ -1351,6 +1628,8 @@ impl KotoriApp {
                     self.ever_shared.remove(&id);
                     if let Some(peer) = self.peers.remove(&id) {
                         self.status = format!("{} が退出しました", peer.display_name);
+                        let notice = self.status.clone();
+                        self.push_notice(format!("👋 {notice}"));
                     }
                 }
                 UiEvent::PeerState(peer) => {
@@ -1358,6 +1637,9 @@ impl KotoriApp {
                         self.speaking_peers.remove(&peer.peer_id);
                     }
                     if !peer.sharing {
+                        if self.fullscreen_peer.as_deref() == Some(peer.peer_id.as_str()) {
+                            self.set_fullscreen_peer(ctx, None);
+                        }
                         // 共有を止めた相手の画面は残さない（ズームも次回は全体表示から）
                         self.remote_textures.remove(&peer.peer_id);
                         self.remote_views.remove(&peer.peer_id);
@@ -1366,10 +1648,10 @@ impl KotoriApp {
                     self.peers.insert(peer.peer_id.clone(), peer);
                 }
                 UiEvent::SelfSpeaking(speaking) => {
-                    self.self_speaking = speaking && !self.muted;
+                    self.self_speaking = speaking && !self.effective_muted();
                 }
                 UiEvent::SelfLevel(level) => {
-                    self.self_level = if self.muted { 0.0 } else { level };
+                    self.self_level = if self.effective_muted() { 0.0 } else { level };
                 }
                 UiEvent::PeerSpeaking(id, speaking) => {
                     if speaking {
@@ -1377,6 +1659,28 @@ impl KotoriApp {
                     } else {
                         self.speaking_peers.remove(&id);
                     }
+                }
+                UiEvent::PeerConnected(id) => {
+                    self.reconnecting = false;
+                    if self.connected_peers.insert(id.clone()) {
+                        let name = self.peers.get(&id).map(|peer| peer.display_name.clone());
+                        self.status = match name {
+                            Some(name) => format!("{name} と通話接続できました"),
+                            None => "通話接続できました".into(),
+                        };
+                        let notice = self.status.clone();
+                        self.push_notice(format!("🟢 {notice}"));
+                    }
+                }
+                UiEvent::Reconnecting {
+                    attempt,
+                    delay_secs,
+                } => {
+                    self.reconnecting = true;
+                    self.connected_peers.clear();
+                    self.status = format!(
+                        "切断されました。自動で再接続します…（{attempt}回目、{delay_secs}秒後）"
+                    );
                 }
                 UiEvent::RemoteVideo(peer_id, w, h, rgba) => {
                     self.ever_shared.insert(peer_id.clone());
@@ -1392,6 +1696,12 @@ impl KotoriApp {
                     self.invite_kind = Some(kind);
                 }
                 UiEvent::Disconnected(reason) => {
+                    self.ptt_held = false;
+                    self.reconnecting = false;
+                    self.connected_peers.clear();
+                    if self.fullscreen_peer.is_some() {
+                        self.set_fullscreen_peer(ctx, None);
+                    }
                     // マイク・画面の送信を止める（音量メーターは動き続ける）。
                     // 世代も進むので、転送途中の分も相手へ届かない。
                     self.mic_gate.close();
@@ -1415,6 +1725,8 @@ impl KotoriApp {
                     self.ever_shared.clear();
                     self.last_remote_frame_at = None;
                     self.status = reason.unwrap_or_else(|| "切断しました".into());
+                    let notice = self.status.clone();
+                    self.push_notice(format!("👋 {notice}"));
                 }
             }
             ctx.request_repaint();
@@ -1529,7 +1841,12 @@ impl KotoriApp {
             // 監視スレッドがデバイス消失・既定変更を検知して開き直す。
             // ここでは初回の結果を表示し、以降の変化は
             // refresh_audio_status が拾って表示を更新する。
-            let io = audio::start(tx, self.mic_gate.epoch_handle(), self.playback.clone());
+            let io = audio::start(
+                tx,
+                self.mic_gate.epoch_handle(),
+                self.playback.clone(),
+                self.playback_gain.clone(),
+            );
             let status = io.status();
             self.audio_io = Some(io);
             self.apply_audio_status(status);
@@ -1738,6 +2055,68 @@ impl KotoriApp {
 impl eframe::App for KotoriApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        self.handle_shortcuts(ctx);
+        self.prune_notices();
+        // 全画面表示中は相手画面だけを出す（ズーム・M/Vキー・通知はそのまま使える）。
+        if let Some(peer_id) = self.fullscreen_peer.clone() {
+            let target = self.peers.get(&peer_id).and_then(|peer| {
+                if !peer.sharing {
+                    return None;
+                }
+                self.remote_textures
+                    .get(&peer_id)
+                    .map(|texture| (peer.display_name.clone(), texture.id(), texture.size_vec2()))
+                    .filter(|(_, _, size)| size.x > 0.0 && size.y > 0.0)
+            });
+            match target {
+                Some((name, texture_id, size)) => {
+                    let mut exit = false;
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none().fill(egui::Color32::from_rgb(17, 17, 17)))
+                        .show(ctx, |ui| {
+                            let avail = ui.max_rect();
+                            let scale = (avail.width() / size.x).min(avail.height() / size.y);
+                            let rect = egui::Rect::from_center_size(avail.center(), size * scale);
+                            self.draw_remote_screen(ui, &peer_id, texture_id, rect);
+                            ui.painter().text(
+                                avail.min + egui::vec2(12.0, 12.0),
+                                egui::Align2::LEFT_TOP,
+                                format!("🖥 {name} の画面"),
+                                egui::FontId::proportional(16.0),
+                                egui::Color32::from_rgb(250, 246, 238),
+                            );
+                            if let Some((notice, _)) = self.notices.last() {
+                                ui.painter().text(
+                                    avail.left_bottom() + egui::vec2(12.0, -12.0),
+                                    egui::Align2::LEFT_BOTTOM,
+                                    notice.clone(),
+                                    egui::FontId::proportional(16.0),
+                                    egui::Color32::from_rgb(250, 246, 238),
+                                );
+                            }
+                            let button_rect = egui::Rect::from_min_size(
+                                egui::pos2(avail.max.x - 196.0, avail.min.y + 8.0),
+                                egui::vec2(188.0, 36.0),
+                            );
+                            if ui
+                                .put(button_rect, egui::Button::new("✕ 全画面を戻す (Esc)"))
+                                .clicked()
+                            {
+                                exit = true;
+                            }
+                        });
+                    if exit {
+                        self.set_fullscreen_peer(ctx, None);
+                    }
+                    ctx.request_repaint_after(repaint_delay(true));
+                    return;
+                }
+                None => {
+                    // 相手が退出・共有停止したら通常表示へ戻る。
+                    self.set_fullscreen_peer(ctx, None);
+                }
+            }
+        }
         self.refresh_audio_status();
         if !self.mic_checked_at_start {
             // 起動直後にマイクを実際に開いて確認する（権限なしを入室前に知らせる）
@@ -1747,7 +2126,7 @@ impl eframe::App for KotoriApp {
         if let Some(rx) = &self.mic_level_rx {
             while let Ok(level) = rx.try_recv() {
                 if !self.joined {
-                    self.self_level = if self.muted { 0.0 } else { level };
+                    self.self_level = if self.effective_muted() { 0.0 } else { level };
                 }
             }
         }
@@ -1972,12 +2351,10 @@ impl eframe::App for KotoriApp {
                     "ミュート"
                 };
                 if ui.button(mute_label).clicked() {
-                    self.muted = !self.muted;
-                    if self.muted {
-                        self.self_speaking = false;
-                    }
-                    let _ = self.cmd_tx.send(UiCommand::SetMuted(self.muted));
+                    let muted = !self.muted;
+                    self.set_base_muted(muted);
                 }
+                ui.small("Mキーでも切替");
                 let share_label = if self.sharing {
                     "画面共有を止める"
                 } else {
@@ -1994,11 +2371,40 @@ impl eframe::App for KotoriApp {
             ui.horizontal(|ui| {
                 ui.label("🎙 マイク音量");
                 ui.add(
-                    egui::ProgressBar::new(if self.muted { 0.0 } else { self.self_level })
-                        .desired_width(160.0),
+                    egui::ProgressBar::new(if self.effective_muted() {
+                        0.0
+                    } else {
+                        self.self_level
+                    })
+                    .desired_width(160.0),
                 );
-                if self.muted {
-                    ui.small("ミュート中");
+                if self.ptt_held && self.muted {
+                    ui.small(
+                        egui::RichText::new("🎙 Vキーで話し中（離すとミュート）").color(LEAF),
+                    );
+                } else if self.muted {
+                    ui.small("ミュート中（Vを押してる間だけ話せるよ）");
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("🔊 全体音量");
+                ui.spacing_mut().slider_width = 180.0;
+                if ui
+                    .add(
+                        egui::Slider::new(
+                            &mut self.volume_percent,
+                            0..=audio::PLAYBACK_GAIN_MAX_PERCENT,
+                        )
+                        .suffix("%"),
+                    )
+                    .changed()
+                {
+                    audio::set_playback_gain_percent(&self.playback_gain, self.volume_percent);
+                }
+                if ui.small_button("100%に戻す").clicked() {
+                    self.volume_percent = audio::PLAYBACK_GAIN_DEFAULT_PERCENT;
+                    audio::set_playback_gain_percent(&self.playback_gain, self.volume_percent);
                 }
             });
 
@@ -2088,23 +2494,32 @@ impl eframe::App for KotoriApp {
             ));
 
             ui.separator();
-            ui.label("参加者");
+            ui.horizontal(|ui| {
+                ui.label("参加者");
+                ui.small(self.connection_label());
+            });
+            // 入室・退出などの一時通知（数秒で消える）
+            for (notice, _) in &self.notices {
+                ui.label(egui::RichText::new(notice).color(LEAF).strong());
+            }
             if self.joined {
                 let mut label = if self.self_name.is_empty() {
                     "テスト（自分）".to_string()
                 } else {
                     format!("{}（自分）", self.self_name)
                 };
-                if self.self_speaking && !self.muted {
+                if self.self_speaking && !self.effective_muted() {
                     label = format!("🟢 {label} 🎙 話してます");
                 }
-                if self.muted {
+                if self.ptt_held && self.muted {
+                    label.push_str(" 🎙 Vで話し中");
+                } else if self.muted {
                     label.push_str(" 🔇");
                 }
                 if self.sharing {
                     label.push_str(" 🖥 画面共有中");
                 }
-                if self.self_speaking && !self.muted {
+                if self.self_speaking && !self.effective_muted() {
                     ui.label(egui::RichText::new(label).color(LEAF).strong());
                 } else {
                     ui.label(label);
@@ -2125,6 +2540,11 @@ impl eframe::App for KotoriApp {
                 if peer.sharing {
                     label.push_str(" 🖥 画面共有中");
                 }
+                if self.connected_peers.contains(&peer.peer_id) {
+                    label.push_str(" ・🟢接続済み");
+                } else {
+                    label.push_str(" ・🟠接続中");
+                }
                 if speaking {
                     ui.label(egui::RichText::new(label).color(LEAF).strong());
                 } else {
@@ -2135,7 +2555,9 @@ impl eframe::App for KotoriApp {
             // 共有中の相手ごとに画面を表示する（同時共有でも並んで見える）。
             // 共有状態が届く前に来たフレームは、状態が届くまで出さない。
             let mut shown_screen = false;
-            for peer in self.peers.values() {
+            // 全画面ボタン・描画で &mut self を使うため相手一覧を先に複製する。
+            let screen_peers: Vec<PeerInfo> = self.peers.values().cloned().collect();
+            for peer in &screen_peers {
                 if !peer.sharing && !self.ever_shared.contains(&peer.peer_id) {
                     continue;
                 }
@@ -2143,7 +2565,12 @@ impl eframe::App for KotoriApp {
                     ui.separator();
                     shown_screen = true;
                 }
-                ui.label(format!("🖥 {} の画面", peer.display_name));
+                ui.horizontal(|ui| {
+                    ui.label(format!("🖥 {} の画面", peer.display_name));
+                    if peer.sharing && ui.button("⛶ 全画面").clicked() {
+                        self.set_fullscreen_peer(ctx, Some(peer.peer_id.clone()));
+                    }
+                });
                 // 共有中は静止画面でも最後のフレームを出し続ける
                 // （フレームが来ないだけで NO INPUT SIGNAL にしない）。
                 // NO INPUT SIGNAL は「共有中だがまだ映像なし」か
@@ -2158,120 +2585,13 @@ impl eframe::App for KotoriApp {
                     if let Some((texture_id, size)) = texture {
                         // 表示枠は従来どおり「横幅に収まる全体表示」の大きさで固定し、
                         // ズームしてもページのレイアウト（高さ）は変えない。
-                        // はみ出した分は表示枠でクリップして描かない。
                         let max_w = ui.available_width();
                         let scale = (max_w / size.x).clamp(0.0, 1.0);
                         let viewport_size = size * scale;
                         if viewport_size.min_elem() > 0.0 {
                             let (rect, _) =
                                 ui.allocate_exact_size(viewport_size, egui::Sense::hover());
-                            let response = ui.interact(
-                                rect,
-                                ui.id()
-                                    .with(("kotori-remote-screen", peer.peer_id.as_str())),
-                                egui::Sense::click_and_drag(),
-                            );
-                            let view =
-                                self.remote_views.entry(peer.peer_id.clone()).or_default();
-                            // リサイズ・相手の解像度変更後も余白を作らない
-                            view.clamp_offset();
-
-                            // 画像上のホイールはズームに使う。ScrollArea はコンテンツ
-                            // 描画の後で smooth_scroll_delta を読むので、ここで消費
-                            // （0化）すればページ全体のスクロールと競合しない。
-                            // 倍率が上限・下限でも消費する（画像の上ではページは
-                            // スクロールせず、離れた場所でスクロールする）。
-                            let mut wheel = 0.0;
-                            let mut zoom_delta = 1.0;
-                            let mut pointer = None;
-                            if response.hovered() {
-                                ui.ctx().input_mut(|input| {
-                                    // 縦ホイールが本命。横だけの時（Shift+ホイール等）は横を使う
-                                    wheel = if input.smooth_scroll_delta.y != 0.0 {
-                                        input.smooth_scroll_delta.y
-                                    } else {
-                                        input.smooth_scroll_delta.x
-                                    };
-                                    input.smooth_scroll_delta = egui::Vec2::ZERO;
-                                    // Ctrl+ホイール／ピンチは egui が zoom_delta に変換する
-                                    zoom_delta = input.zoom_delta();
-                                    pointer = input.pointer.hover_pos();
-                                });
-                            }
-                            if response.double_clicked() {
-                                view.reset();
-                            } else {
-                                if response.dragged_by(egui::PointerButton::Primary) {
-                                    view.pan_by(response.drag_delta() / viewport_size);
-                                }
-                                if wheel != 0.0 || zoom_delta != 1.0 {
-                                    if let Some(pointer) = pointer {
-                                        let cursor = (pointer - rect.min) / viewport_size;
-                                        let factor =
-                                            (wheel * REMOTE_ZOOM_WHEEL_SPEED).exp() * zoom_delta;
-                                        view.zoom_at(cursor, factor);
-                                    }
-                                    // ホイールの滑らかさの残り（次フレーム以降の分）も
-                                    // すぐ処理できるよう再描画を促す
-                                    ui.ctx().request_repaint();
-                                }
-                            }
-                            let hovered = response.hovered();
-                            let cursor_icon = if response.dragged() {
-                                egui::CursorIcon::Grabbing
-                            } else if view.zoom > REMOTE_ZOOM_MIN {
-                                egui::CursorIcon::Grab
-                            } else {
-                                egui::CursorIcon::ZoomIn
-                            };
-                            let _ = response.on_hover_cursor(cursor_icon);
-
-                            // with_clip_rect は ScrollArea のクリップとも交差するので、
-                            // スクロールで半分隠れた時も枠の外へはみ出さない
-                            let painter = ui.painter().with_clip_rect(rect);
-                            painter.rect_filled(
-                                rect,
-                                0.0,
-                                egui::Color32::from_rgb(17, 17, 17),
-                            );
-                            painter.image(
-                                texture_id,
-                                view.image_rect(rect),
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::WHITE,
-                            );
-                            if hovered || view.zoom > REMOTE_ZOOM_MIN {
-                                let badge = if view.zoom > REMOTE_ZOOM_MIN {
-                                    format!(
-                                        "{:.1}x ・ ドラッグで移動 ・ ダブルクリックで戻す",
-                                        view.zoom
-                                    )
-                                } else {
-                                    "ホイールで拡大".to_string()
-                                };
-                                let galley = painter.layout_no_wrap(
-                                    badge,
-                                    egui::FontId::proportional(13.0),
-                                    egui::Color32::from_rgb(250, 246, 238),
-                                );
-                                let badge_rect = egui::Rect::from_min_size(
-                                    rect.min + egui::vec2(8.0, 8.0),
-                                    galley.size() + egui::vec2(16.0, 8.0),
-                                );
-                                painter.rect_filled(
-                                    badge_rect,
-                                    6.0,
-                                    egui::Color32::from_black_alpha(160),
-                                );
-                                painter.galley(
-                                    badge_rect.min + egui::vec2(8.0, 4.0),
-                                    galley,
-                                    egui::Color32::WHITE,
-                                );
-                            }
+                            self.draw_remote_screen(ui, &peer.peer_id, texture_id, rect);
                             continue;
                         }
                     }
@@ -2731,6 +3051,16 @@ mod tests {
         let (active, orphaned) = joins.reap_finished().await;
         assert!(active.is_none());
         assert!(orphaned.is_empty());
+    }
+
+    #[test]
+    fn effective_muted_ptt_only_overrides_mute_while_held() {
+        // ミュート中: Vを押してる間だけ話せる
+        assert!(effective_muted(true, false));
+        assert!(!effective_muted(true, true));
+        // ミュート解除中: Vの有無で変わらない
+        assert!(!effective_muted(false, false));
+        assert!(!effective_muted(false, true));
     }
 
     #[test]

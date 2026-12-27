@@ -37,12 +37,15 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.view.Gravity
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import java.net.Inet4Address
@@ -75,6 +78,26 @@ class MainActivity : Activity() {
     private lateinit var shareButton: Button
     private lateinit var remoteView: ImageView
     private lateinit var noSignalView: TextView
+    /** 入室・退出の通知（直近1件）。トーストと合わせて出す。 */
+    private lateinit var noticeLabel: TextView
+    private lateinit var volumeLabel: TextView
+    private lateinit var volumeSeekBar: SeekBar
+    private lateinit var fullscreenButton: Button
+    /** 相手画面の枠。全画面時は decorView へ付け替えるので保持する。 */
+    private lateinit var remoteFrame: FrameLayout
+    private lateinit var rootLayout: LinearLayout
+    /** 全画面表示中か。付け替え先のオーバーレイと閉じるボタン。 */
+    private var isFullscreen = false
+    private var fullscreenOverlay: FrameLayout? = null
+    /** 通常表示での remoteFrame の位置（全画面から戻す場所）。 */
+    private var remoteFrameIndex = -1
+    /**
+     * 前回確認した相手の表示名一覧（同名が複数いても数で比べる）。
+     * null は「基準未取得」で、入室直後の既存参加者を入室通知にしない。
+     */
+    private var knownPeers: List<String>? = null
+    /** 全体音量 0.0〜1.0。再生スレッドが AudioTrack へ反映する。 */
+    @Volatile private var playbackVolume = 1f
     /** 相手画面のズーム状態。View変換（scale/translation）だけで表現し、
      *  ビットマップ更新（setImageBitmap/invalidate）には一切触れない。 */
     private var remoteScale = 1f
@@ -231,8 +254,9 @@ class MainActivity : Activity() {
             setPadding(48, 48, 48, 48)
             setBackgroundColor(Color.rgb(250, 246, 238))
         }
+        rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.2"
+            text = "🐦 Kotori Call v1.0.0-beta.3"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -326,6 +350,37 @@ class MainActivity : Activity() {
         root.addView(muteButton)
         root.addView(speakerButton)
         root.addView(shareButton)
+        // 全体音量（相手の声ぜんぶ）。AudioTrack.setVolume の範囲 0〜100%。
+        // 端末の音量ボタンとは別に、アプリ内だけで効く。次回起動でも保持する。
+        playbackVolume = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            .getFloat(PREF_VOLUME, 1f).coerceIn(0f, 1f)
+        volumeLabel = TextView(this).apply {
+            text = volumeLabelText()
+            textSize = 14f
+            setTextColor(ink)
+        }
+        volumeSeekBar = SeekBar(this).apply {
+            max = 100
+            progress = (playbackVolume * 100).toInt()
+            contentDescription = "全体音量"
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(
+                    seekBar: SeekBar?, progress: Int, fromUser: Boolean
+                ) {
+                    playbackVolume = progress / 100f
+                    volumeLabel.text = volumeLabelText()
+                }
+
+                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+
+                override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                        .putFloat(PREF_VOLUME, playbackVolume).apply()
+                }
+            })
+        }
+        root.addView(volumeLabel)
+        root.addView(volumeSeekBar)
         // 署名が変わった版は上書きできないことがある。その時の案内を
         // インストール画面で困らないよう先に小さく出しておく。
         root.addView(TextView(this).apply {
@@ -347,6 +402,12 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(166, 124, 82))
         }
         root.addView(localMessage)
+        noticeLabel = TextView(this).apply {
+            textSize = 14f
+            setTextColor(leaf)
+            visibility = View.GONE
+        }
+        root.addView(noticeLabel)
 
         // 予備方式（Tailscale）は普段の導線から外し、折りたたんで小さく置く。
         // 既定はログイン不要モードで「部屋を作る」一択。
@@ -401,7 +462,12 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        val remoteFrame = FrameLayout(this).apply {
+        fullscreenButton = Button(this).apply {
+            text = "⛶ 相手の画面を全画面で見る"
+            setOnClickListener { enterFullscreen() }
+        }
+        root.addView(fullscreenButton)
+        remoteFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 (240f * resources.displayMetrics.density).toInt()
@@ -650,6 +716,179 @@ class MainActivity : Activity() {
         applyRemoteZoom()
     }
 
+    // ---- 入室・退出の通知 / 接続状態の要約 / 全体音量 ----
+
+    private fun volumeLabelText(): String =
+        "🔊 全体音量: ${(playbackVolume * 100).toInt()}%"
+
+    /**
+     * Rust の statusText から相手一覧を取り出す。
+     * 相手の行は必ず「名前・接続済」か「名前・接続中…」を含む
+     * （発話中は先頭に 🟢 と名前の後に ・🎙話してます が付く）。
+     * 自分の行・入室待ち・エラー行には付かないので、それで見分ける。
+     * 戻り値は (表示名, 接続済か) の一覧。
+     */
+    private fun parsePeers(statusText: String): List<Pair<String, Boolean>> {
+        val peers = mutableListOf<Pair<String, Boolean>>()
+        for (line in statusText.lineSequence()) {
+            val connectedIndex = line.indexOf("・接続済")
+            val connectingIndex = line.indexOf("・接続中…")
+            val index = when {
+                connectedIndex >= 0 -> connectedIndex
+                connectingIndex >= 0 -> connectingIndex
+                else -> continue
+            }
+            val name = line.substring(0, index)
+                .removePrefix("🟢 ")
+                .removeSuffix("・🎙話してます")
+            if (name.isNotEmpty()) {
+                peers.add(name to (connectedIndex >= 0))
+            }
+        }
+        return peers
+    }
+
+    /**
+     * 前回との参加者の差分を入室・退出として通知する。
+     * 同名の人が複数いても人数の増減で判定できるよう多重集合で比べる。
+     * 入室直後の初回（knownPeers == null）は基準取得だけで通知しない
+     * （先に入っていた人を「入室しました」と誤報しないため）。
+     */
+    private fun checkPeerChanges(peers: List<Pair<String, Boolean>>) {
+        val names = peers.map { it.first }
+        val known = knownPeers
+        knownPeers = names
+        if (known == null) return
+        val remaining = known.toMutableList()
+        val joinedNames = names.filter { !remaining.remove(it) }
+        val leftNames = remaining
+        if (joinedNames.isEmpty() && leftNames.isEmpty()) return
+        val messages = mutableListOf<String>()
+        joinedNames.forEach { messages.add("${it}さんが入室しました") }
+        leftNames.forEach { messages.add("${it}さんが退出しました") }
+        val text = messages.joinToString("、")
+        noticeLabel.text = "🔔 $text"
+        noticeLabel.visibility = View.VISIBLE
+        toast(text)
+    }
+
+    /**
+     * 接続品質の要約。Rust 側に遅延（RTT）等の計測値は無いので、
+     * 既存の「接続済／接続中…」から出せる範囲だけを正直に出す。
+     */
+    private fun connectionSummary(peers: List<Pair<String, Boolean>>): String {
+        if (peers.isEmpty()) return "接続: 相手の入室待ち"
+        val connected = peers.count { it.second }
+        return if (connected == peers.size) {
+            "接続: 🟢 全員接続済（${peers.size}人）"
+        } else {
+            "接続: 🟡 接続中…（$connected/${peers.size}人が接続済）"
+        }
+    }
+
+    // ---- 相手画面の全画面表示 ----
+
+    /**
+     * 相手画面の枠を画面いっぱいのオーバーレイへ付け替え、
+     * システムバーも隠す（immersive）。枠ごと移すのでズーム操作
+     * （ピンチ/ドラッグ/ダブルタップ）と NO INPUT SIGNAL 表示は
+     * そのまま使える。戻す時は元の位置へ差し戻す。
+     */
+    private fun enterFullscreen() {
+        if (isFullscreen || !::remoteFrame.isInitialized) return
+        remoteFrameIndex = rootLayout.indexOfChild(remoteFrame)
+        rootLayout.removeView(remoteFrame)
+        val overlay = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        remoteFrame.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        overlay.addView(remoteFrame)
+        val closeButton = Button(this).apply {
+            text = "✕ 全画面を閉じる"
+            setOnClickListener { exitFullscreen() }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply { setMargins(24, 24, 24, 24) }
+        }
+        overlay.addView(closeButton)
+        (window.decorView as ViewGroup).addView(
+            overlay,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        fullscreenOverlay = overlay
+        isFullscreen = true
+        setImmersive(true)
+        // 枠の大きさが変わるのでズームの移動クランプを合わせ直す。
+        applyRemoteZoom()
+    }
+
+    private fun exitFullscreen() {
+        if (!isFullscreen) return
+        val overlay = fullscreenOverlay
+        fullscreenOverlay = null
+        isFullscreen = false
+        setImmersive(false)
+        if (overlay != null) {
+            overlay.removeView(remoteFrame)
+            (window.decorView as ViewGroup).removeView(overlay)
+        }
+        remoteFrame.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            (240f * resources.displayMetrics.density).toInt()
+        )
+        val index = if (remoteFrameIndex in 0..rootLayout.childCount) {
+            remoteFrameIndex
+        } else {
+            rootLayout.childCount
+        }
+        rootLayout.addView(remoteFrame, index)
+        applyRemoteZoom()
+    }
+
+    /** システムバーの表示/非表示。API 30+ は WindowInsetsController、
+     *  Android 9〜10 は旧 systemUiVisibility フラグを使う。 */
+    @Suppress("DEPRECATION")
+    private fun setImmersive(hide: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val controller = window.insetsController ?: return
+            if (hide) {
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsets.Type.systemBars())
+            } else {
+                controller.show(WindowInsets.Type.systemBars())
+            }
+        } else {
+            window.decorView.systemUiVisibility = if (hide) {
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+            } else {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (isFullscreen) {
+            exitFullscreen()
+        } else {
+            super.onBackPressed()
+        }
+    }
+
     // ---- UI更新 ----
 
     private fun refreshUi() {
@@ -668,6 +907,9 @@ class MainActivity : Activity() {
             noSignalView.visibility = View.GONE
             lastVideoEpoch = -1L
             resetRemoteZoom()
+            knownPeers = null
+            noticeLabel.visibility = View.GONE
+            exitFullscreen()
             toast("切断されました")
         }
         // 前面サービス／画面共有の開始失敗はサービス側からここで拾って表示する。
@@ -698,7 +940,15 @@ class MainActivity : Activity() {
         }
         // ルームコード入力で招待コピーの有効/無効が追従するよう毎回更新する
         updateButtons()
-        status.text = NativeBridge.statusText()
+        val statusText = NativeBridge.statusText()
+        if (joined) {
+            // 参加者の変化（入室・退出）通知と接続状態の要約。
+            val peers = parsePeers(statusText)
+            checkPeerChanges(peers)
+            status.text = statusText + "\n" + connectionSummary(peers)
+        } else {
+            status.text = statusText
+        }
 
         // 画面スロットの持ち主が変わったら古い画面（残像）を消す。
         val epoch = NativeBridge.videoEpoch()
@@ -750,6 +1000,11 @@ class MainActivity : Activity() {
         muteButton.text = if (muted) "ミュート解除" else "ミュート"
         speakerButton.isEnabled = nativeOk && joined && !leaving
         speakerButton.text = "🔊 出力: ${audioRouteLabel()}（タップで切替）"
+        // 全画面は入室中のみ（未入室では映す相手画面が無い）。
+        // 音量スライダーは入室前から調整できるよう常時有効。
+        if (::fullscreenButton.isInitialized) {
+            fullscreenButton.isEnabled = nativeOk && joined && !leaving
+        }
         // 共有は同意画面表示中・開始中・停止中は連打できないようにする。
         // 共有状態はサービス側が正（システムUIから止められた場合に追従する）。
         shareButton.isEnabled = nativeOk && joined && !leaving &&
@@ -1011,6 +1266,9 @@ class MainActivity : Activity() {
                     noSignalView.visibility = View.GONE
                     lastVideoEpoch = NativeBridge.videoEpoch()
                     resetRemoteZoom()
+                    // 入室時点の参加者を基準にし、以降の増減だけ通知する。
+                    knownPeers = null
+                    noticeLabel.visibility = View.GONE
                     startAudioThreads()
                     if (createdRoom) {
                         // 入室できてから初めて招待文をコピー済みにする。
@@ -1061,6 +1319,9 @@ class MainActivity : Activity() {
         noSignalView.visibility = View.GONE
         lastVideoEpoch = -1L
         resetRemoteZoom()
+        knownPeers = null
+        noticeLabel.visibility = View.GONE
+        exitFullscreen()
         updateButtons()
         // 退出完了まで再入室を止める（先に再入室すると、遅れて終わる
         // 退出処理が新しい通話を切ってしまう）
@@ -1501,7 +1762,14 @@ class MainActivity : Activity() {
         }
         try {
             track.play()
+            // 全体音量スライダーの値を AudioTrack へ反映する。
+            // 変わった時だけ setVolume する（毎回呼ぶ必要はない）。
+            var appliedVolume = -1f
             while (isCurrentGeneration(generation)) {
+                if (playbackVolume != appliedVolume) {
+                    appliedVolume = playbackVolume
+                    track.setVolume(appliedVolume)
+                }
                 val pcm = NativeBridge.pollAudioPcm()
                 if (pcm.isEmpty()) {
                     Thread.sleep(10)
@@ -1596,5 +1864,7 @@ class MainActivity : Activity() {
         private const val UI_TICK_MS = 50L
         private const val REMOTE_MIN_SCALE = 1f
         private const val REMOTE_MAX_SCALE = 5f
+        private const val PREFS_NAME = "kotori-call"
+        private const val PREF_VOLUME = "playbackVolume"
     }
 }

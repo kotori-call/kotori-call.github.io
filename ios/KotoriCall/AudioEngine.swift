@@ -25,6 +25,15 @@ final class AudioEngine {
 
     private let engine = AVAudioEngine()
     private let player = AVAudioPlayerNode()
+    /// 全体音量 0.0〜1.0（相手の声ぜんぶ）。player.volume へ反映する。
+    /// エンジン再起動（割り込み復帰等）でも保てるよう値を持っておく。
+    private(set) var volume: Float = 1.0
+
+    /// 全体音量を設定する。通話前でも呼べ、開始時・再起動時に反映される。
+    func setVolume(_ newValue: Float) {
+        volume = min(max(newValue, 0), 1)
+        player.volume = volume
+    }
     private var converter: AVAudioConverter?
     private var pollTimer: Timer?
     private(set) var isRunning = false
@@ -118,6 +127,8 @@ final class AudioEngine {
         // 構成変更で接続が外れている場合があるので毎回つなぎ直す。
         engine.disconnectNodeOutput(player)
         engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
+        // 再接続・再起動のたびに全体音量を合わせ直す。
+        player.volume = volume
 
         let input = engine.inputNode
         // エコーキャンセル/ノイズ抑制（OS の音声処理）。

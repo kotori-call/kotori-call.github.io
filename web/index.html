@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.2 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.3 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -40,11 +40,20 @@
   figcaption{font-size:14px;color:var(--brown)}
   .small{font-size:13px;color:var(--brown)}
   .hidden{display:none}
+  #peerNotice{color:var(--green-d);font-weight:700;min-height:1.6em;margin:8px 0 0}
+  .peerQuality{font-size:13px;color:var(--brown)}
+  .peerVol{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--brown);margin-top:4px}
+  .peerVol input[type="range"]{flex:1;width:auto;min-width:0;padding:0}
+  .captionRow{display:flex;align-items:center;gap:10px;margin-top:6px}
+  .captionRow figcaption{flex:1}
+  button.fullscreenBtn{min-height:40px;padding:8px 14px;font-size:14px;flex:none}
+  .videoFrame:fullscreen{width:100%;height:100%;border-radius:0}
+  .videoFrame:-webkit-full-screen{width:100%;height:100%;border-radius:0}
 </style>
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.2</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.3</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -75,7 +84,9 @@
       <button type="button" id="share">🖥 画面を共有</button>
       <button type="button" id="leave">退出</button>
     </div>
+    <p class="small">キーボードの M キーでもミュートを切り替えられるよ</p>
     <p class="small" id="shareNote"></p>
+    <p id="peerNotice" aria-live="polite"></p>
     <h2>参加者</h2>
     <ul id="peers"></ul>
     <div class="videos" id="videos"></div>
@@ -455,7 +466,7 @@ const state={
   micPromise:null,meterToken:null,roomFullSince:0,roomFullRetry:false,meterRafId:null,meterUsesTimeout:false,
   iceExpiresAt:0,
   creatingPeers:new Map(),signalChains:new Map(),
-  audioCtx:null,dummyAudioCtx:null,ice:null
+  audioCtx:null,dummyAudioCtx:null,ice:null,notifyAudioCtx:null,peerNoticeTimer:null,meLi:null
 };
 
 function effectiveMuted(){return state.muted||!state.micTrack;}
@@ -606,16 +617,215 @@ setInterval(()=>{ // 発話表示＋NO INPUT SIGNAL判定
   }
 },250);
 
-function renderPeers(){
-  const ul=$("peers"); ul.innerHTML="";
-  const me=document.createElement("li");
-  me.textContent=`${state.name}（自分）${effectiveMuted()?" 🔇":" 🎙"}${state.sharing?" 🖥 共有中":""}`;
-  ul.appendChild(me);
-  for(const p of state.peers.values()){
-    p.li=document.createElement("li");
-    p.li.textContent=`${p.info.display_name}${p.info.muted?" 🔇":" 🎙"}${p.info.sharing?" 🖥 共有中":""}`;
-    ul.appendChild(p.li);
+// ---------- 入室・退出の通知（表示＋短い音） ----------
+// AudioContext はユーザー操作（タップ／クリック）後にだけ作る／再開する。
+// 失敗しても通話は止めない。
+function unlockNotifyAudio(){
+  try{
+    var AC=window.AudioContext||window.webkitAudioContext;
+    if(!AC)return;
+    if(!state.notifyAudioCtx)state.notifyAudioCtx=new AC();
+    resumeAudioCtx(state.notifyAudioCtx);
+  }catch(e){}
+}
+function playNotifySound(joined){
+  try{
+    var ctx=state.notifyAudioCtx||state.audioCtx;
+    if(!ctx)return; // ユーザー操作前は鳴らさない
+    resumeAudioCtx(ctx);
+    if(ctx.state&&ctx.state!=="running")return;
+    var notes=joined?[880,1318.5]:[1318.5,880]; // 入室は上がる音、退出は下がる音
+    var t=ctx.currentTime;
+    for(var i=0;i<notes.length;i++){
+      var osc=ctx.createOscillator(),gain=ctx.createGain();
+      osc.type="sine"; osc.frequency.value=notes[i];
+      var start=t+i*0.12;
+      gain.gain.setValueAtTime(0.0001,start);
+      gain.gain.exponentialRampToValueAtTime(0.08,start+0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001,start+0.11);
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.start(start); osc.stop(start+0.12);
+    }
+  }catch(e){}
+}
+function notifyPeer(msg,joined){
+  try{
+    var el=$("peerNotice");
+    if(el)el.textContent=msg;
+    clearTimeout(state.peerNoticeTimer);
+    state.peerNoticeTimer=setTimeout(function(){
+      var e2=$("peerNotice");
+      if(e2&&e2.textContent===msg)e2.textContent="";
+    },6000);
+  }catch(e){}
+  playNotifySound(joined);
+}
+
+// ---------- 相手ごとの接続品質（getStats の RTT 目安＋ICE状態） ----------
+function updateQualityText(p){
+  if(!p.qualityEl)return;
+  var ice=(p.pc&&p.pc.iceConnectionState)||"不明";
+  var text;
+  if(p.lastRttMs!==null&&p.lastRttMs!==undefined){
+    var label=p.lastRttMs<80?"良好":(p.lastRttMs<200?"普通":"不安定");
+    text="接続品質: "+label+" 約"+p.lastRttMs+"ms ・ ICE: "+ice;
+  }else{
+    text="接続品質: ICE: "+ice; // RTTが取れない時は状態のみ
   }
+  if(p.qualityEl.textContent!==text)p.qualityEl.textContent=text;
+}
+function handleStatsReport(p,report){
+  var best=null,bestScore=-1;
+  function consider(s){
+    if(!s)return;
+    var rtt=null,score=0;
+    if(s.type==="candidate-pair"){
+      if(s.currentRoundTripTime!==undefined)rtt=s.currentRoundTripTime;
+      if(s.selected)score+=4;
+      if(s.nominated)score+=2;
+      if(s.state==="succeeded")score+=2;
+      else if(s.state==="in-progress")score+=1;
+    }else if(s.type==="remote-inbound-rtp"&&s.roundTripTime!==undefined){
+      rtt=s.roundTripTime; score=1;
+    }else return;
+    if(rtt===null||rtt===undefined||isNaN(rtt))return;
+    if(score>bestScore){bestScore=score;best=rtt;}
+  }
+  try{
+    if(report&&typeof report.forEach==="function"){
+      report.forEach(function(s){consider(s);});
+    }else if(report&&typeof report.result==="function"){
+      // 古いChrome形式（RTCStatsReport.result()、googRttはms文字列）
+      var arr=report.result();
+      for(var i=0;i<arr.length;i++){
+        var r=arr[i],obj={type:r.type};
+        try{
+          var names=r.names?r.names():[];
+          for(var j=0;j<names.length;j++)obj[names[j]]=r.stat(names[j]);
+        }catch(e){}
+        if(obj.type==="googCandidatePair"){
+          obj.type="candidate-pair";
+          if(obj.googActiveConnection==="true")obj.selected=true;
+          if(obj.googRtt!==undefined)
+            obj.currentRoundTripTime=parseFloat(obj.googRtt)/1000;
+        }
+        consider(obj);
+      }
+    }
+  }catch(e){}
+  if(best!==null)p.lastRttMs=Math.round(best*1000);
+  updateQualityText(p);
+}
+function pollPeerQuality(p){
+  updateQualityText(p);
+  if(!p.pc||!p.pc.getStats||p.statsBusy)return;
+  p.statsBusy=true;
+  var done=function(){p.statsBusy=false;};
+  setTimeout(done,3000); // コールバックが来なくても次回に回す
+  function callbackForm(){
+    try{
+      p.pc.getStats(function(rep){done();handleStatsReport(p,rep);},
+        function(){done();});
+    }catch(e){done();}
+  }
+  try{
+    var r=p.pc.getStats();
+    if(r&&r.then){
+      r.then(function(rep){done();handleStatsReport(p,rep);},
+        function(){done();});
+    }else if(r){
+      done(); handleStatsReport(p,r);
+    }else{
+      callbackForm(); // 古いChromeはコールバック形式のみ
+    }
+  }catch(e){callbackForm();}
+}
+setInterval(function(){
+  for(const p of state.peers.values())pollPeerQuality(p);
+},2000);
+
+// 相手の行（名前・品質・音量スライダー）は一度だけ作って再利用する。
+// renderPeers のたびに作り直すと音量調整中のスライダーが途切れるため。
+function ensurePeerLi(p){
+  if(p.li)return p.li;
+  var li=document.createElement("li");
+  p.peerLabel=document.createElement("div");
+  p.qualityEl=document.createElement("div");
+  p.qualityEl.className="peerQuality";
+  p.qualityEl.textContent="接続品質: 確認中…";
+  var volRow=document.createElement("div");
+  volRow.className="peerVol";
+  var volLabel=document.createElement("span");
+  volLabel.textContent="音量";
+  var slider=document.createElement("input");
+  slider.type="range"; slider.min="0"; slider.max="100"; slider.step="1";
+  slider.value=String(Math.round((p.volume===undefined?1:p.volume)*100));
+  slider.setAttribute("aria-label",p.info.display_name+" の音量");
+  var volVal=document.createElement("span");
+  volVal.textContent=slider.value+"%";
+  function applyVolume(){
+    var v=parseInt(slider.value,10);
+    if(isNaN(v))v=100;
+    p.volume=Math.min(1,Math.max(0,v/100));
+    volVal.textContent=Math.round(p.volume*100)+"%";
+    try{if(p.audioEl)p.audioEl.volume=p.volume;}catch(e){}
+  }
+  slider.addEventListener("input",applyVolume);
+  slider.addEventListener("change",applyVolume);
+  p.volumeSlider=slider;
+  volRow.appendChild(volLabel);
+  volRow.appendChild(slider);
+  volRow.appendChild(volVal);
+  li.appendChild(p.peerLabel);
+  li.appendChild(p.qualityEl);
+  li.appendChild(volRow);
+  p.li=li;
+  return li;
+}
+
+function renderPeers(){
+  const ul=$("peers");
+  if(!state.meLi)state.meLi=document.createElement("li");
+  state.meLi.textContent=`${state.name}（自分）${effectiveMuted()?" 🔇":" 🎙"}${state.sharing?" 🖥 共有中":""}`;
+  const desired=[state.meLi];
+  for(const p of state.peers.values()){
+    ensurePeerLi(p);
+    p.peerLabel.textContent=`${p.info.display_name}${p.info.muted?" 🔇":" 🎙"}${p.info.sharing?" 🖥 共有中":""}`;
+    updateQualityText(p);
+    desired.push(p.li);
+  }
+  // 並びが同じ行は触らない（音量スライダー操作を途切れさせない）
+  for(let i=0;i<desired.length;i++){
+    if(ul.children[i]!==desired[i])
+      ul.insertBefore(desired[i],ul.children[i]||null);
+  }
+  while(ul.children.length>desired.length)
+    ul.removeChild(ul.children[ul.children.length-1]);
+}
+
+// 画面共有の全画面表示。枠（videoFrame）ごと全画面にするので
+// ズーム（videoへのtransform）もそのまま効く。
+function requestPeerFullscreen(peer){
+  var frame=peer.frame,video=peer.videoEl;
+  var req=frame&&(frame.requestFullscreen||frame.webkitRequestFullscreen
+    ||frame.mozRequestFullScreen||frame.msRequestFullscreen);
+  if(req){
+    try{
+      var r=req.call(frame); // 古いブラウザはPromiseを返さない
+      if(r&&r.catch)r.catch(function(e){
+        notice("全画面にできなかったよ: "
+          +(e&&e.message?e.message:"ブラウザに許可されなかったみたい"));
+      });
+      return;
+    }catch(e){
+      notice("全画面にできなかったよ: "+(e&&e.message?e.message:e));
+      return;
+    }
+  }
+  if(video&&video.webkitEnterFullscreen){ // iOS Safari等
+    try{video.webkitEnterFullscreen();return;}catch(e){}
+  }
+  notice("このブラウザでは全画面表示に対応してないよ。ピンチ／ホイールでズームして見てね");
 }
 
 // 相手画面のズーム（ピンチ／ホイールで1〜5倍、ドラッグ移動、ダブルタップ／ダブルクリックでリセット）
@@ -760,7 +970,7 @@ async function createPeerInternal(info){
   if(!PC)throw new Error("このブラウザは通話（WebRTC）に対応してないよ。Chromeを更新してね");
   const pc=new PC({iceServers:state.ice});
   const peer={info,pc,isOfferer:state.myId<info.peer_id,restartAttempts:0,analyser:null,dummyTracks:[],
-    pendingIce:[],everShared:!!info.sharing};
+    pendingIce:[],everShared:!!info.sharing,volume:1,lastRttMs:null,statsBusy:false};
   state.peers.set(info.peer_id,peer);
   // 音声・画面の送受信枠を最初から用意（共有開始は replaceTrack で済む）。
   // 実トラックが無い枠にはダミーを付けて SSRC を宣言する（上記コメント参照）。
@@ -813,8 +1023,15 @@ async function createPeerInternal(info){
   peer.noSignal.className="noSignal"; peer.noSignal.textContent="NO INPUT SIGNAL";
   const cap=document.createElement("figcaption");
   cap.textContent=info.display_name+" の画面（ピンチ／ホイールでズーム、ドラッグで移動、ダブルタップ／ダブルクリックでリセット）";
+  const capRow=document.createElement("div");
+  capRow.className="captionRow";
+  const fsBtn=document.createElement("button");
+  fsBtn.type="button"; fsBtn.className="fullscreenBtn";
+  fsBtn.textContent="⛶ 全画面";
+  fsBtn.onclick=function(){requestPeerFullscreen(peer);};
+  capRow.appendChild(cap); capRow.appendChild(fsBtn);
   peer.frame.appendChild(peer.videoEl);peer.frame.appendChild(peer.noSignal);
-  peer.figure.appendChild(peer.frame);peer.figure.appendChild(cap);
+  peer.figure.appendChild(peer.frame);peer.figure.appendChild(capRow);
   const zoom=attachZoom(peer.frame,peer.videoEl,()=>!!(peer.info.sharing&&peer.lastFrameAt>0));
   peer.resetZoom=zoom.reset; peer.clampZoom=zoom.clamp;
   $("videos").appendChild(peer.figure);
@@ -826,6 +1043,7 @@ async function createPeerInternal(info){
     const stream=ev.streams[0]||new MediaStream([ev.track]);
     if(ev.track.kind==="audio"){
       if(!peer.audioEl){peer.audioEl=new Audio();peer.audioEl.autoplay=true;}
+      try{peer.audioEl.volume=(peer.volume===undefined?1:peer.volume);}catch(e){}
       peer.audioEl.srcObject=stream;
       safePlay(peer.audioEl);
       try{peer.analyser=analyserFor(stream);}catch(e){}
@@ -836,6 +1054,7 @@ async function createPeerInternal(info){
     }
   };
   pc.oniceconnectionstatechange=()=>{
+    updateQualityText(peer);
     if(pc.iceConnectionState==="failed"&&peer.isOfferer&&peer.restartAttempts<3){
       peer.restartAttempts++;
       var sigAtSchedule=state.sig;
@@ -975,8 +1194,18 @@ async function connect(){
         try{await createPeer(info);}catch(e){notice("相手との接続準備に失敗したよ: "+(e&&e.message?e.message:e));}
       }
     },
-    onPeerJoined:info=>{if(gen===state.connectGen)createPeer(info).catch(e=>notice("相手との接続準備に失敗したよ: "+(e&&e.message?e.message:e)));},
-    onPeerLeft:id=>{if(gen===state.connectGen)removePeer(id);},
+    onPeerJoined:info=>{
+      if(gen!==state.connectGen)return;
+      notifyPeer(info.display_name+" が入室したよ🐦",true);
+      createPeer(info).catch(e=>notice("相手との接続準備に失敗したよ: "+(e&&e.message?e.message:e)));
+    },
+    onPeerLeft:id=>{
+      if(gen!==state.connectGen)return;
+      const p=state.peers.get(id);
+      const name=p?p.info.display_name:"相手";
+      removePeer(id);
+      notifyPeer(name+" が退出したよ",false);
+    },
     onPeerState:info=>{
       if(gen!==state.connectGen)return;
       const p=state.peers.get(info.peer_id);
@@ -1056,6 +1285,7 @@ async function enter(server,code){
     $("lobby").classList.add("hidden");
     $("room").classList.remove("hidden");
     $("roomCode").textContent=code;
+    $("peerNotice").textContent="";
     $("inviteText").value=inviteText();
     updateShareButton();
     await connect();
@@ -1237,10 +1467,36 @@ $("leave").onclick=()=>{
   state.joined=false;
   clearPeers();
   stopMic(); // マイクとメーターを止める（ミュート状態は保持）
+  $("peerNotice").textContent="";
   $("room").classList.add("hidden");
   $("lobby").classList.remove("hidden");
   notice("退出したよ。またね🐦",true);
 };
+// 通知音の AudioContext はユーザー操作後に作る／再開する
+document.addEventListener("pointerdown",unlockNotifyAudio);
+document.addEventListener("keydown",unlockNotifyAudio);
+// Mキーでミュート切替（入力欄フォーカス中・IME変換中・修飾キー併用時は無効）
+document.addEventListener("keydown",function(e){
+  if(e.repeat||e.isComposing||e.ctrlKey||e.metaKey||e.altKey)return;
+  var key=(e.key||"").toLowerCase();
+  if(key!=="m"&&e.code!=="KeyM")return;
+  var t=e.target;
+  if(t){
+    var tag=(t.tagName||"").toLowerCase();
+    if(tag==="input"||tag==="textarea"||tag==="select"||t.isContentEditable)return;
+  }
+  if($("room").classList.contains("hidden"))return; // 部屋の中だけ
+  e.preventDefault();
+  $("mute").click();
+});
+// 全画面の出入りで枠サイズが変わるので、ズーム位置を枠内に収め直す
+["fullscreenchange","webkitfullscreenchange"].forEach(function(ev){
+  document.addEventListener(ev,function(){
+    setTimeout(function(){
+      for(const p of state.peers.values())if(p.clampZoom)p.clampZoom();
+    },50);
+  });
+});
 window.addEventListener("beforeunload",()=>{if(state.sig&&state.joined)state.sig.leave();});
 
 // 招待リンク（?code=…&server=…）で開かれたら自動入力

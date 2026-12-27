@@ -18,7 +18,7 @@ fn repo_file(rel: &str) -> String {
 fn version_is_consistent_everywhere() {
     let v = env!("CARGO_PKG_VERSION");
     // iOS MARKETING_VERSION は Apple の制約で数字とドットのみ
-    // （1.0.0-beta.2 → 1.0.0）。beta 表記は表示とファイル名で出す。
+    // （1.0.0-beta.3 → 1.0.0）。beta 表記は表示とファイル名で出す。
     let marketing = v.split('-').next().unwrap_or(v);
     let checks: &[(&str, String)] = &[
         (
