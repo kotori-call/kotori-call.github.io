@@ -37,6 +37,9 @@ const MAX_PLAYBACK_SAMPLES: usize = 48_000;
 const MAX_POLL_SAMPLES: usize = 4_800;
 /// 画面フレームをクライアントへ渡す最小間隔（60fps上限。キュー肥大防止）。
 const MIN_SCREEN_INTERVAL: Duration = Duration::from_millis(16);
+/// 共有中でもこの時間フレームが来なければ NO INPUT SIGNAL とする。
+/// 送信側 keepalive（約1.2秒間隔）で静止画面でもフレームは届く前提。
+const NO_INPUT_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// イベント受信タスクと JNI 関数で共有する状態。
 struct Shared {
@@ -70,6 +73,8 @@ struct Shared {
     video_epoch: u64,
     /// 現在の持ち主のフレームを一度でも表示したか。
     video_shown: bool,
+    /// 現在の持ち主の最終フレーム受信時刻（フレーム途絶の判定用）。
+    last_video_frame_at: Option<Instant>,
     /// この入室で誰かが共有したことがあるか（NO INPUT SIGNAL 判定用）。
     ever_shared: bool,
     last_screen_sent: Option<Instant>,
@@ -96,6 +101,7 @@ impl Shared {
             screen_owner: None,
             video_epoch: 0,
             video_shown: false,
+            last_video_frame_at: None,
             ever_shared: false,
             last_screen_sent: None,
         }
@@ -121,6 +127,7 @@ impl Shared {
         self.screen_owner = None;
         self.video_epoch += 1;
         self.video_shown = false;
+        self.last_video_frame_at = None;
         self.ever_shared = false;
         self.last_screen_sent = None;
     }
@@ -147,6 +154,7 @@ impl Shared {
                 self.video = None;
                 self.video_dims = (0, 0);
                 self.video_shown = false;
+                self.last_video_frame_at = None;
                 self.video_epoch += 1;
             }
         }
@@ -154,13 +162,63 @@ impl Shared {
 
     /// NO INPUT SIGNAL を出すべきか。
     /// - 共有中だがまだ1フレームも来ていない: 出す
-    /// - 共有中でフレーム表示済み: 静止画面でも出さない
+    /// - 共有中でフレームが届いている（静止画面の keepalive 含む）: 出さない
+    /// - 共有中でも一定時間フレームが途絶えた: 出す
     /// - 共有が止まった後（この入室で共有があった）: 出す
     /// - 誰も共有していない: 出さない
     fn no_input_signal(&self) -> bool {
-        self.joined
-            && ((self.screen_owner.is_some() && !self.video_shown)
-                || (self.screen_owner.is_none() && self.ever_shared))
+        self.no_input_signal_at(Instant::now())
+    }
+
+    fn no_input_signal_at(&self, now: Instant) -> bool {
+        if !self.joined {
+            return false;
+        }
+        if self.screen_owner.is_some() {
+            return !self.video_shown
+                || match self.last_video_frame_at {
+                    Some(at) => now.duration_since(at) >= NO_INPUT_FRAME_TIMEOUT,
+                    None => true,
+                };
+        }
+        self.ever_shared
+    }
+
+    /// デコード済みフレームを表示スロットへ入れる。入れたら true。
+    /// 共有停止後に遅れて届いたフレームで持ち主を復活させたり
+    /// NO INPUT SIGNAL を消したりしないよう、送信者が共有中の
+    /// 場合だけ受け入れる。
+    fn accept_remote_frame(
+        &mut self,
+        from: &PeerId,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        now: Instant,
+    ) -> bool {
+        let sender_sharing = self.peers.iter().any(|p| &p.peer_id == from && p.sharing);
+        if !sender_sharing {
+            if self.screen_owner.as_deref() == Some(from.as_str()) {
+                self.refresh_screen_owner();
+            }
+            return false;
+        }
+        if self.screen_owner.is_none() {
+            // 共有状態の通知よりフレームが先に来た場合の受け皿。
+            // ただし上の確認どおり、相手が共有中の時だけ採用する。
+            self.screen_owner = Some(from.clone());
+            self.ever_shared = true;
+        }
+        if self.screen_owner.as_deref() != Some(from.as_str()) {
+            // 同時共有の混線防止。デコード自体は全員分続けるので、
+            // 持ち主が交代しても次のフレームからすぐ表示できる。
+            return false;
+        }
+        self.video_dims = (width, height);
+        self.video = Some((width, height, rgba));
+        self.video_shown = true;
+        self.last_video_frame_at = Some(now);
+        true
     }
 
     fn status_text(&self) -> String {
@@ -383,21 +441,7 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                     let Some(mut shared) = lock_shared_current(generation) else {
                         break;
                     };
-                    // 表示スロットの持ち主のフレームだけ出す（同時共有の
-                    // 混線防止）。デコード自体は全員分続けるので、持ち主が
-                    // 交代しても次のフレームからすぐ表示できる。
-                    if shared.screen_owner.is_none()
-                        && shared.peers.iter().any(|p| p.peer_id == from)
-                    {
-                        // 共有状態の通知よりフレームが先に来た場合の受け皿。
-                        shared.screen_owner = Some(from.clone());
-                        shared.ever_shared = true;
-                    }
-                    if shared.screen_owner.as_deref() == Some(from.as_str()) {
-                        shared.video_dims = (width, height);
-                        shared.video = Some((width, height, rgba));
-                        shared.video_shown = true;
-                    }
+                    shared.accept_remote_frame(&from, width, height, rgba, Instant::now());
                 }
             }
             CallEvent::PeerConnected(peer_id) => {
@@ -866,6 +910,7 @@ mod tests {
         assert_eq!(shared.screen_owner.as_deref(), Some("p1"));
         assert!(shared.no_input_signal());
         shared.video_shown = true;
+        shared.last_video_frame_at = Some(Instant::now());
         assert!(!shared.no_input_signal());
         // p2 も共有を始めても持ち主は p1 のまま（混線しない）。
         shared.peers[1].sharing = true;
@@ -883,6 +928,56 @@ mod tests {
         shared.reset("退出しました");
         assert!(!shared.no_input_signal());
         assert!(shared.screen_owner.is_none());
+    }
+
+    #[test]
+    fn late_frame_after_share_stop_does_not_clear_no_input() {
+        let mut shared = Shared::new();
+        shared.joined = true;
+        let peer = |id: &str, sharing: bool| PeerInfo {
+            peer_id: id.into(),
+            display_name: id.into(),
+            muted: false,
+            sharing,
+        };
+        let now = Instant::now();
+        let frame = || vec![0u8; 16];
+
+        // p1 が共有開始し、フレームが届けば NO INPUT SIGNAL は消える。
+        shared.peers = vec![peer("p1", true), peer("p2", true)];
+        shared.refresh_screen_owner();
+        assert_eq!(shared.screen_owner.as_deref(), Some("p1"));
+        assert!(shared.no_input_signal_at(now));
+        assert!(shared.accept_remote_frame(&"p1".to_string(), 2, 2, frame(), now));
+        assert!(!shared.no_input_signal_at(now));
+        // keepalive 間隔（約1.2秒）では静止画面でも出ないが、
+        // フレームが途絶えれば共有中でも出す。
+        assert!(!shared.no_input_signal_at(now + Duration::from_millis(1_200)));
+        assert!(shared.no_input_signal_at(now + NO_INPUT_FRAME_TIMEOUT));
+        // 持ち主でない p2 のフレームは表示スロットに入らない。
+        assert!(!shared.accept_remote_frame(&"p2".to_string(), 2, 2, frame(), now));
+
+        // p1 が共有停止。遅れて届いたフレームで持ち主が復活したり
+        // NO INPUT SIGNAL が消えたりしない。
+        shared.peers[0].sharing = false;
+        shared.peers[1].sharing = false;
+        shared.refresh_screen_owner();
+        assert!(shared.screen_owner.is_none());
+        assert!(shared.no_input_signal_at(now));
+        assert!(!shared.accept_remote_frame(&"p1".to_string(), 2, 2, frame(), now));
+        assert!(shared.screen_owner.is_none());
+        assert!(shared.no_input_signal_at(now));
+        // 知らない相手のフレームも採用しない。
+        assert!(!shared.accept_remote_frame(&"p9".to_string(), 2, 2, frame(), now));
+        assert!(shared.screen_owner.is_none());
+
+        // 再共有したら、フレームが来るまでは NO INPUT SIGNAL。
+        shared.peers[0].sharing = true;
+        shared.refresh_screen_owner();
+        assert_eq!(shared.screen_owner.as_deref(), Some("p1"));
+        assert!(shared.no_input_signal_at(now));
+        assert!(shared.accept_remote_frame(&"p1".to_string(), 2, 2, frame(), now));
+        assert!(!shared.no_input_signal_at(now));
     }
 
     #[test]

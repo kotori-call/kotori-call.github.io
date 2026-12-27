@@ -5,9 +5,8 @@ import UIKit
 /// 通話画面の状態。Rust コア（NativeBridge）との橋渡しをする。
 @MainActor
 final class CallViewModel: ObservableObject {
-    @Published var displayName: String {
-        didSet { UserDefaults.standard.set(displayName, forKey: "displayName") }
-    }
+    /// 表示名は保存・復元しない（毎回空欄から。空欄なら「テスト」）。
+    @Published var displayName = ""
     @Published var serverURL: String {
         didSet { UserDefaults.standard.set(serverURL, forKey: "serverURL") }
     }
@@ -40,7 +39,8 @@ final class CallViewModel: ObservableObject {
     private var pendingRestoreCode: String?
 
     init() {
-        displayName = UserDefaults.standard.string(forKey: "displayName") ?? ""
+        // 過去に保存された表示名が残っていても初期表示されないよう消す。
+        UserDefaults.standard.removeObject(forKey: "displayName")
         // 既定はログイン不要モード（公開ブローカー）。保存済みが ws:// の
         // 旧設定でも、部屋を作る時は公開ブローカーへ切り替える。
         serverURL = UserDefaults.standard.string(forKey: "serverURL")

@@ -58,7 +58,16 @@ class CallService : Service() {
     private var lastFrameBuffer: ByteArray? = null
     private var lastFrameWidth = 0
     private var lastFrameHeight = 0
-    private var lastFrameAtMs = 0L
+    // 実フレームを最後に送った時刻（60fps間引き用）と、keepalive含め
+    // 何かしら最後に送った時刻（再送間隔用）は分ける。混ぜると
+    // keepalive直後に変わって静止した画面の最終フレームを間引きで
+    // 捨てて、古い画面を送り続けてしまう。
+    private var lastRealFrameAtMs = 0L
+    private var lastSentAtMs = 0L
+    // 間引きで今は送れない最新フレーム。捨てずに保持して後で送る。
+    private var pendingFrameBuffer: ByteArray? = null
+    private var pendingFrameWidth = 0
+    private var pendingFrameHeight = 0
 
     /**
      * 静止画面の保持フレーム再送。MediaProjection は画面が変わらないと
@@ -72,12 +81,39 @@ class CallService : Service() {
             if (!isSharing) return
             val frame = lastFrameBuffer
             if (frame != null && lastFrameWidth > 0 && lastFrameHeight > 0 &&
-                SystemClock.uptimeMillis() - lastFrameAtMs >= KEEPALIVE_INTERVAL_MS
+                SystemClock.uptimeMillis() - lastSentAtMs >= KEEPALIVE_INTERVAL_MS
             ) {
                 NativeBridge.sendScreenFrame(frame, lastFrameWidth, lastFrameHeight)
-                lastFrameAtMs = SystemClock.uptimeMillis()
+                // 実フレームの間引き時刻は更新しない（直後の実フレームを捨てない）
+                lastSentAtMs = SystemClock.uptimeMillis()
             }
             handler.postDelayed(this, KEEPALIVE_CHECK_MS)
+        }
+    }
+
+    /** 間引きで保持した最新フレームを、間隔が空いたら送る。 */
+    private val pendingFlushRunnable = object : Runnable {
+        override fun run() {
+            if (!isSharing) return
+            val frame = pendingFrameBuffer ?: return
+            val width = pendingFrameWidth
+            val height = pendingFrameHeight
+            pendingFrameBuffer = null
+            pendingFrameWidth = 0
+            pendingFrameHeight = 0
+            if (width <= 0 || height <= 0) return
+            NativeBridge.sendScreenFrame(frame, width, height)
+            val now = SystemClock.uptimeMillis()
+            lastRealFrameAtMs = now
+            lastSentAtMs = now
+            // 保持フレームとして残し、次フレームはもう1枚へ書く
+            val previous = lastFrameBuffer
+            lastFrameBuffer = frame
+            lastFrameWidth = width
+            lastFrameHeight = height
+            if (frameBuffer == null && previous != null && previous.size == frame.size) {
+                frameBuffer = previous
+            }
         }
     }
 
@@ -306,7 +342,11 @@ class CallService : Service() {
         captureWidth = width
         captureHeight = height
         frameBuffer = ByteArray(width * height * 4)
-        lastFrameAtMs = 0L
+        lastRealFrameAtMs = 0L
+        lastSentAtMs = 0L
+        pendingFrameBuffer = null
+        pendingFrameWidth = 0
+        pendingFrameHeight = 0
         isSharing = true
         // 共有中の回転に追従する（解除は stopSharing）。
         val dm = getSystemService(DisplayManager::class.java)
@@ -400,6 +440,10 @@ class CallService : Service() {
         lastFrameBuffer = null
         lastFrameWidth = 0
         lastFrameHeight = 0
+        handler.removeCallbacks(pendingFlushRunnable)
+        pendingFrameBuffer = null
+        pendingFrameWidth = 0
+        pendingFrameHeight = 0
         // 旧 Reader は Surface 差し替え後に閉じる（先に閉じると
         // VirtualDisplay の描画先が無くなる瞬間ができる）。
         try {
@@ -425,8 +469,6 @@ class CallService : Service() {
             val height = image.height
             if (width <= 0 || height <= 0) return
             val now = SystemClock.uptimeMillis()
-            if (now - lastFrameAtMs < MIN_FRAME_INTERVAL_MS) return
-            lastFrameAtMs = now
 
             val plane = image.planes.firstOrNull() ?: return
             val buffer = plane.buffer
@@ -465,16 +507,46 @@ class CallService : Service() {
                     }
                 }
             }
+            if (now - lastRealFrameAtMs < MIN_FRAME_INTERVAL_MS) {
+                // 間引きで今は送らないが、最新フレームとして保持して
+                // 後で送る（変わって静止した画面の最終フレームを
+                // 取りこぼして古い画面を送り続けないため）。
+                val oldPending = pendingFrameBuffer
+                pendingFrameBuffer = out
+                pendingFrameWidth = width
+                pendingFrameHeight = height
+                frameBuffer = if (oldPending != null && oldPending.size == out.size) {
+                    oldPending
+                } else {
+                    null
+                }
+                val handler = captureHandler
+                if (handler != null) {
+                    handler.removeCallbacks(pendingFlushRunnable)
+                    // Rust側の60fps間引きにも引っかからないよう少し余分に空ける
+                    val delayMs = MIN_FRAME_INTERVAL_MS - (now - lastRealFrameAtMs) + 4L
+                    handler.postDelayed(pendingFlushRunnable, delayMs)
+                }
+                return
+            }
+            // 実フレームを送るので、保持中の古いフレームは不要
+            captureHandler?.removeCallbacks(pendingFlushRunnable)
+            val oldPending = pendingFrameBuffer
+            pendingFrameBuffer = null
+            pendingFrameWidth = 0
+            pendingFrameHeight = 0
             NativeBridge.sendScreenFrame(out, width, height)
+            lastRealFrameAtMs = now
+            lastSentAtMs = now
             // 保持フレームとして残し、次フレームはもう1枚へ書く。
             val previous = lastFrameBuffer
             lastFrameBuffer = out
             lastFrameWidth = width
             lastFrameHeight = height
-            frameBuffer = if (previous != null && previous.size == out.size) {
-                previous
-            } else {
-                null
+            frameBuffer = when {
+                previous != null && previous.size == out.size -> previous
+                oldPending != null && oldPending.size == out.size -> oldPending
+                else -> null
             }
         } finally {
             image.close()
@@ -485,9 +557,15 @@ class CallService : Service() {
         val wasSharing = isSharing
         isSharing = false
         captureHandler?.removeCallbacks(keepaliveRunnable)
+        captureHandler?.removeCallbacks(pendingFlushRunnable)
         lastFrameBuffer = null
         lastFrameWidth = 0
         lastFrameHeight = 0
+        pendingFrameBuffer = null
+        pendingFrameWidth = 0
+        pendingFrameHeight = 0
+        lastRealFrameAtMs = 0L
+        lastSentAtMs = 0L
         try {
             displayManager?.unregisterDisplayListener(displayListener)
         } catch (e: Exception) {
