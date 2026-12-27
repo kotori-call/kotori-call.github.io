@@ -809,9 +809,21 @@ fn spawn_tailscale_install(result_tx: Sender<String>) {
 /// マイクが使えない時の案内文（理由＋直し方）。黙って無視しないための表示。
 #[cfg_attr(not(feature = "audio"), allow(dead_code))]
 fn mic_guidance(error: &str) -> String {
-    format!(
-        "⚠ マイクが使えません: {error}\n直し方: Windowsの設定 > プライバシーとセキュリティ > マイク で「マイクへのアクセス」と「デスクトップアプリがマイクにアクセスできるようにする」をオンにして、このアプリを再起動してね"
-    )
+    // 原因で案内を分ける。デバイスなし・未対応形式にプライバシー設定を
+    // 案内しても直らない。監視スレッドが自動再試行するので再起動は不要。
+    if error.contains("見つかりません") {
+        format!(
+            "⚠ マイクが使えません: {error}\n直し方: マイク（またはマイク付きイヤホン）を繋いで、Windowsの設定 > システム > サウンド で入力デバイスに選ばれているか確認してね。繋げば自動で再確認するよ"
+        )
+    } else if error.contains("未対応") {
+        format!(
+            "⚠ マイクが使えません: {error}\n直し方: 別のマイクを試すか、Windowsの設定 > システム > サウンド > マイクのプロパティで形式を変えてね。直れば自動で再確認するよ"
+        )
+    } else {
+        format!(
+            "⚠ マイクが使えません: {error}\n直し方: Windowsの設定 > プライバシーとセキュリティ > マイク で「マイクへのアクセス」と「デスクトップアプリがマイクにアクセスできるようにする」をオンにしてね。直れば自動で再確認するよ（再起動は不要）"
+        )
+    }
 }
 
 /// 表示名を決める。空欄ならブラウザ版と同じ「テスト」で入室する。
@@ -1373,6 +1385,9 @@ impl KotoriApp {
                 }
                 UiEvent::Status(s) => self.status = s,
                 UiEvent::InviteUrl(url, kind) => {
+                    // 退出後の再入室が別部屋（公開ブローカー）へ行かないよう
+                    // 接続先欄も実際の部屋の接続先に合わせる（LAN作成時）。
+                    self.server_url = url.clone();
                     self.invite_url = Some(url);
                     self.invite_kind = Some(kind);
                 }
@@ -2298,6 +2313,8 @@ impl eframe::App for KotoriApp {
                     {
                         if let Some(display_name) = self.validated_display_name() {
                             self.room_code = RoomCode::generate().as_str().to_string();
+                            self.invite_url = None;
+                            self.invite_kind = None;
                             self.hosting = true;
                             self.mic_gate.close();
                             self.screen_gate.close();
@@ -2595,6 +2612,8 @@ mod tests {
     fn mic_guidance_includes_reason_and_fix() {
         let text = mic_guidance("マイクが見つかりません");
         assert!(text.contains("マイクが見つかりません"));
+        assert!(text.contains("サウンド"));
+        let text = mic_guidance("アクセスが拒否されました");
         assert!(text.contains("プライバシーとセキュリティ"));
         assert!(text.contains("マイクへのアクセス"));
     }

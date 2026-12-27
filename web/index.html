@@ -452,12 +452,17 @@ const state={
   micStream:null,micTrack:null,screenStream:null,screenTrack:null,
   muted:false,sharing:false,joined:false,leaving:false,reconnectAttempt:0,reconnectTimer:null,
   entering:false,shareStarting:false,shareToken:null,connectGen:0,everJoined:false,fatalJoinError:null,lastErrorMsg:null,
-  micPromise:null,meterToken:null,meterRafId:null,meterUsesTimeout:false,
+  micPromise:null,meterToken:null,roomFullSince:0,roomFullRetry:false,meterRafId:null,meterUsesTimeout:false,
   iceExpiresAt:0,
   creatingPeers:new Map(),signalChains:new Map(),
   audioCtx:null,dummyAudioCtx:null,ice:null
 };
 
+function effectiveMuted(){return state.muted||!state.micTrack;}
+function updateMuteButton(){
+  $("mute").textContent=!state.micTrack?"🎙 マイクを有効化"
+    :(state.muted?"🎙 ミュート解除":"🔇 ミュート");
+}
 function ensureMic(){
   if(state.micTrack)return Promise.resolve(true);
   if(state.micPromise)return state.micPromise; // 二重実行せず同じ取得を待つ
@@ -482,6 +487,16 @@ async function ensureMicInternal(){
     state.micStream=stream;
     state.micTrack=stream.getAudioTracks()[0];
     state.micTrack.enabled=!state.muted;
+    const acquiredTrack=state.micTrack;
+    if(acquiredTrack)acquiredTrack.onended=function(){
+      // マイク抜去等で死んだら聞く専門表示・presenceへ追随する。
+      if(state.micTrack!==acquiredTrack)return;
+      state.micTrack=null; state.micStream=null; stopMeter();
+      $("micState").textContent="マイクが止まったよ（聞く専門）。マイクを繋ぎ直して「マイクを有効化」を押してね";
+      if(state.sig)state.sig.setMuted(true);
+      updateMuteButton(); renderPeers();
+    };
+    updateMuteButton();
     $("micState").textContent="🎙 マイクOK";
     notice(""); // マイクが使えるようになったら古いエラーは消す
     // メーターの失敗で「聞く専門」表示にしない（声自体は通っている）
@@ -502,6 +517,8 @@ async function ensureMicInternal(){
     };
     const guide=(e&&byName[e.name])||("ブラウザの設定でマイクを許可するか、Chromeを更新してね。理由: "+(e&&e.message?e.message:e));
     $("micState").textContent="マイクが使えないよ（聞く専門で入るね）。"+guide;
+    if(state.sig)state.sig.setMuted(true);
+    updateMuteButton(); if(state.name)renderPeers();
     return false;
   }
 }
@@ -592,7 +609,7 @@ setInterval(()=>{ // 発話表示＋NO INPUT SIGNAL判定
 function renderPeers(){
   const ul=$("peers"); ul.innerHTML="";
   const me=document.createElement("li");
-  me.textContent=`${state.name}（自分）${state.muted?" 🔇":" 🎙"}${state.sharing?" 🖥 共有中":""}`;
+  me.textContent=`${state.name}（自分）${effectiveMuted()?" 🔇":" 🎙"}${state.sharing?" 🖥 共有中":""}`;
   ul.appendChild(me);
   for(const p of state.peers.values()){
     p.li=document.createElement("li");
@@ -730,8 +747,10 @@ function createPeer(info){
       // 作成途中で失敗したらゾンビpeer（枠・PC）を残さない
       if(state.peers.has(info.peer_id))removePeer(info.peer_id);
       throw e;
-    })
-    .finally(()=>state.creatingPeers.delete(info.peer_id));
+    });
+  // Promise.finally は古いChromeに無いので then 両対応で後始末する。
+  const clearCreating=function(){state.creatingPeers.delete(info.peer_id);};
+  promise.then(clearCreating,clearCreating);
   state.creatingPeers.set(info.peer_id,promise);
   return promise;
 }
@@ -946,10 +965,11 @@ async function connect(){
     onJoined:async(myId,existing)=>{
       if(gen!==state.connectGen)return;
       state.myId=myId; state.joined=true; state.everJoined=true; state.reconnectAttempt=0;
+      state.roomFullSince=0; state.roomFullRetry=false;
       notice(""); // 接続できたら古いエラー表示は消す
       state.lastErrorMsg=null;
       $("status").textContent="入室したよ🐦 招待文を友達に送ってね";
-      state.sig.setMuted(state.muted); state.sig.setSharing(state.sharing);
+      state.sig.setMuted(effectiveMuted()); state.sig.setSharing(state.sharing);
       renderPeers();
       for(const info of existing){
         try{await createPeer(info);}catch(e){notice("相手との接続準備に失敗したよ: "+(e&&e.message?e.message:e));}
@@ -968,10 +988,20 @@ async function connect(){
     onSignal:(from,payload)=>{if(gen===state.connectGen)handleSignal(from,payload);},
     onError:msg=>{
       if(gen!==state.connectGen)return;
-      notice(msg);
       state.lastErrorMsg=msg;
+      // 入室済み後の満員判定は自分の残像presenceが原因のことがある。
+      // 残像が消えるまで（最大150秒）再接続で待つ。
+      if(state.everJoined&&msg.indexOf("満員")>=0){
+        if(!state.roomFullSince)state.roomFullSince=Date.now();
+        if(Date.now()-state.roomFullSince<150000){
+          state.roomFullRetry=true;
+          notice("部屋が満員と判定されたよ。自分の残像かもしれないので、少し待って再接続を試すね");
+          return;
+        }
+      }
+      notice(msg);
       // 入室前の拒否・満員・無応答は再接続を繰り返さずロビーへ戻す
-      if(!state.everJoined)state.fatalJoinError=msg;
+      if(!state.everJoined||msg.indexOf("満員")>=0)state.fatalJoinError=msg;
     },
     onClose:final=>{
       if(gen!==state.connectGen)return; // 古い接続の切断で再接続しない
@@ -979,7 +1009,7 @@ async function connect(){
       const fatal=state.fatalJoinError;
       clearPeers(); state.joined=false;
       if(state.leaving)return;
-      if(final||fatal||!state.everJoined){
+      if((final&&!state.roomFullRetry)||fatal||!state.everJoined){
         backToLobby(fatal||state.lastErrorMsg||"接続が切れたよ。もう一度試してね");
         return;
       }
@@ -989,7 +1019,7 @@ async function connect(){
       $("status").textContent=`切断されたよ。${wait}秒後に自動で再接続するね`;
       state.reconnectTimer=setTimeout(()=>{if(gen===state.connectGen)connect();},wait*1000);
     }
-  },{muted:state.muted,sharing:state.sharing});
+  },{muted:effectiveMuted(),sharing:state.sharing});
   }catch(e){
     backToLobby("接続先URLが正しくないみたい。招待文を丸ごと貼り直してね");
     return;
@@ -1016,10 +1046,12 @@ async function enter(server,code){
     state.server=server; state.code=code; state.name=name;
     state.leaving=false; state.reconnectAttempt=0;
     state.everJoined=false; state.fatalJoinError=null;
+    state.roomFullSince=0; state.roomFullRetry=false;
     state.connectGen++;
     // ミュート状態は再入室でも保持する（ボタン表示も合わせる）。
-    $("mute").textContent=state.muted?"🎙 ミュート解除":"🔇 ミュート";
+    updateMuteButton();
     await ensureMic();
+    updateMuteButton();
     if(state.leaving)return; // マイク確認中に退出されたら入室しない
     $("lobby").classList.add("hidden");
     $("room").classList.remove("hidden");
@@ -1086,7 +1118,7 @@ $("mute").onclick=async()=>{
       state.muted=false;
       state.micTrack.enabled=true;
       for(const p of state.peers.values())safeReplaceTrack(p.audioSender,state.micTrack);
-      $("mute").textContent="🔇 ミュート";
+      updateMuteButton();
       if(state.sig)state.sig.setMuted(false);
       renderPeers();
     }
@@ -1094,7 +1126,7 @@ $("mute").onclick=async()=>{
   }
   state.muted=!state.muted;
   if(state.micTrack)state.micTrack.enabled=!state.muted;
-  $("mute").textContent=state.muted?"🎙 ミュート解除":"🔇 ミュート";
+  updateMuteButton();
   if(state.sig)state.sig.setMuted(state.muted);
   renderPeers();
 };

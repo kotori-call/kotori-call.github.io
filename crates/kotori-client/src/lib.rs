@@ -248,8 +248,12 @@ pub async fn join_room(
         joined_tx,
         gate.clone(),
     ));
-    let (peer_id, peers) = tokio::time::timeout(Duration::from_secs(20), joined_rx)
-        .await
+    let joined = tokio::time::timeout(Duration::from_secs(20), joined_rx).await;
+    if joined.is_err() {
+        // タイムアウト後に接続が成立して一瞬入室する幽霊を防ぐ。
+        gate.leave.store(true, Ordering::SeqCst);
+    }
+    let (peer_id, peers) = joined
         .map_err(|_| "入室がタイムアウトしました".to_string())?
         .map_err(|_| "接続が切れました".to_string())??;
     Ok(CallHandle {
@@ -298,6 +302,18 @@ fn push_pcm_capped(buffer: &mut Vec<i16>, pcm: &[i16]) {
 
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// 入室済み後の room_full を再試行する上限。満員部屋で瞬断すると
+/// 自分の残像 presence（will 未発火・retained ts 90秒以内）が他人として
+/// 数えられ満員判定になるため、残像が消えるまで待って入り直す。
+const ROOM_FULL_RETRY_WINDOW: Duration = Duration::from_secs(150);
+
+fn room_full_should_retry(ever_joined: bool, since_first: Option<Duration>) -> bool {
+    ever_joined
+        && since_first
+            .map(|d| d < ROOM_FULL_RETRY_WINDOW)
+            .unwrap_or(true)
+}
 
 /// 再接続の待ち時間（秒）。1→2→4→8→15で頭打ち。
 fn reconnect_delay_secs(attempt: u32) -> u64 {
@@ -355,6 +371,8 @@ async fn run_actor(
     let mut screen_keyframe_needed = false;
     let mut last_level_at = Instant::now() - Duration::from_secs(1);
     let mut attempt: u32 = 0;
+    let mut ever_joined = false;
+    let mut room_full_since: Option<Instant> = None;
 
     // 切断したら同じ部屋へ自動で再入室する（Wi-Fi の瞬断対策）。
     'reconnect: loop {
@@ -460,6 +478,8 @@ async fn run_actor(
                     let Some(msg) = incoming else { break };
                     if let ServerMessage::Joined { peer_id, peers: existing, .. } = &msg {
                         attempt = 0;
+                        ever_joined = true;
+                        room_full_since = None;
                         if let Some(tx) = joined_tx.take() {
                             let _ = tx.send(Ok((peer_id.clone(), existing.clone())));
                         }
@@ -479,16 +499,32 @@ async fn run_actor(
                             }
                         }
                     }
+                    let mut suppress_error_action = false;
                     if let ServerMessage::Error { code, message } = &msg {
-                        if let Some(tx) = joined_tx.take() {
+                        if code == "room_full"
+                            && joined_tx.is_none()
+                            && room_full_should_retry(
+                                ever_joined,
+                                room_full_since.map(|t| t.elapsed()),
+                            )
+                        {
+                            // 入室済み後の満員判定は、自分の残像 presence が
+                            // 原因のことがある。残像が消えるまで再接続で
+                            // 待つ（上限超過で下の終了経路へ）。エラー表示は
+                            // Reconnecting 表示に任せて毎回出さない。
+                            if room_full_since.is_none() {
+                                room_full_since = Some(Instant::now());
+                            }
+                            suppress_error_action = true;
+                        } else if let Some(tx) = joined_tx.take() {
                             let _ = tx.send(Err(message.clone()));
                             join_rejected = true;
                         } else if code == "room_full" {
-                            // 入室後に人数上限で退出させられた場合。
-                            // 自動再接続すると満員の部屋へ入り直して
-                            // 退出を繰り返すので、ここで終了する。
                             join_rejected = true;
                         }
+                    }
+                    if suppress_error_action {
+                        break;
                     }
                     if std::env::var("KOTORI_DEBUG").is_ok() {
                         eprintln!("[client] server msg: {msg:?}");
@@ -1625,6 +1661,17 @@ mod tests {
         // 静止画面で NO INPUT SIGNAL にしない・presence stale は15秒。
         assert!(!html.contains("45000"), "presence stale が45秒のまま");
         assert!(html.contains("const live=p.info.sharing&&hasFrame;"));
+    }
+
+    #[test]
+    fn room_full_retry_only_after_join_within_window() {
+        assert!(!room_full_should_retry(false, None));
+        assert!(room_full_should_retry(true, None));
+        assert!(room_full_should_retry(true, Some(Duration::from_secs(90))));
+        assert!(!room_full_should_retry(
+            true,
+            Some(Duration::from_secs(151))
+        ));
     }
 
     #[test]

@@ -151,6 +151,10 @@ final class CallViewModel: ObservableObject {
                 if ok {
                     self.isInRoom = true
                     self.message = nil
+                    if createdRoom {
+                        // Android版と同じく、作成成功で招待を自動コピーする。
+                        self.copyInvite()
+                    }
                     self.pendingRestoreServer = nil
                     self.pendingRestoreCode = nil
                     // ミュート状態は再入室でも保持する。
@@ -206,14 +210,12 @@ final class CallViewModel: ObservableObject {
     /// クリップボードの招待文からサーバーURLとルームコードを読み取る。
     func pasteInvite() {
         let text = UIPasteboard.general.string ?? ""
-        guard let serverRange = text.range(
+        // サーバーURLは任意。コードだけの貼り付けは現在の接続先
+        // （既定は公開ブローカー）で補完する。
+        let serverRange = text.range(
             of: "(?:wss?|mqtts?)://[^\\s、。]+", options: .regularExpression)
-        else {
-            message = "招待文からサーバーとコードを読み取れませんでした"
-            return
-        }
-        let server = String(text[serverRange])
-        let rest = text.replacingOccurrences(of: server, with: " ")
+        let server = serverRange.map { String(text[$0]) }
+        let rest = server.map { text.replacingOccurrences(of: $0, with: " ") } ?? text
         let words = rest.components(separatedBy: CharacterSet.alphanumerics.inverted)
         // コードの探し方（優先順）:
         // 1. 「ルームコード: XXXX」のラベル付き（招待文の正式形式。
@@ -223,12 +225,24 @@ final class CallViewModel: ObservableObject {
         // 3. 旧形式: 数字＋大文字を含む4〜32文字（最長を採用）
         var code: String?
         if let regex = try? NSRegularExpression(
-            pattern: "ルームコード\\s*[:：]?\\s*([A-Za-z0-9]{4,32})"),
+            pattern: "ルームコード\\s*[:：]?\\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)"),
             let match = regex.firstMatch(
                 in: rest, range: NSRange(rest.startIndex..., in: rest)),
             let codeRange = Range(match.range(at: 1), in: rest)
         {
-            code = String(rest[codeRange])
+            // ハイフン区切りコードは先頭断片だけ拾わず全体を採用する。
+            let cleaned = String(rest[codeRange]).replacingOccurrences(of: "-", with: "")
+            if (4...32).contains(cleaned.count) { code = cleaned }
+        }
+        if code == nil,
+            let regex = try? NSRegularExpression(
+                pattern: "\\b([A-Za-z0-9]{4}(?:-[A-Za-z0-9]{4})+)\\b"),
+            let match = regex.firstMatch(
+                in: rest, range: NSRange(rest.startIndex..., in: rest)),
+            let codeRange = Range(match.range(at: 1), in: rest)
+        {
+            let cleaned = String(rest[codeRange]).replacingOccurrences(of: "-", with: "")
+            if (4...32).contains(cleaned.count) { code = cleaned }
         }
         if code == nil {
             code = words.first(where: { word in
@@ -247,7 +261,7 @@ final class CallViewModel: ObservableObject {
             message = "招待文からサーバーとコードを読み取れませんでした"
             return
         }
-        serverURL = server
+        if let server { serverURL = server }
         roomCode = code.uppercased()
         message = "招待を読み取りました。「部屋に入る」を押してね"
     }

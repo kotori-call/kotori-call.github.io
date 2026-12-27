@@ -125,9 +125,14 @@ impl Liveness {
 
 /// 従来方式: kotori-signaling サーバーへ WebSocket 直結（LAN / Tailscale）。
 async fn connect_direct(server_url: &str, join_msg: &ClientMessage) -> Result<Transport, String> {
-    let (ws, _) = tokio_tungstenite::connect_async(server_url)
-        .await
-        .map_err(|e| format!("シグナリングサーバーへ接続できません: {e}"))?;
+    // 無応答サーバーで接続待ちが無期限にならないよう MQTT 側と同じ上限。
+    let (ws, _) = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio_tungstenite::connect_async(server_url),
+    )
+    .await
+    .map_err(|_| "シグナリングサーバーから応答がありません".to_string())?
+    .map_err(|e| format!("シグナリングサーバーへ接続できません: {e}"))?;
     let (in_tx, in_rx) = mpsc::channel(TRANSPORT_CAPACITY);
     let (out_tx, mut out_rx) = mpsc::channel::<ClientMessage>(TRANSPORT_CAPACITY);
     let join_msg = join_msg.clone();

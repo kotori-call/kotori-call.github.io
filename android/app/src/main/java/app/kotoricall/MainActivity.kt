@@ -28,6 +28,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
 import android.view.GestureDetector
@@ -439,6 +440,15 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // 設定でマイクを許可して戻ったら古い警告を消す。
+        if (::localMessage.isInitialized &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED &&
+            localMessage.text.contains("マイクの許可")
+        ) {
+            localMessage.text = ""
+            localMessage.setOnClickListener(null)
+        }
         // Playストア／Tailscaleから戻ってきた時に接続状態へ追従する
         if (::tailscaleLabel.isInitialized && ::tailscaleButton.isInitialized) {
             refreshTailscaleUi()
@@ -1172,8 +1182,21 @@ class MainActivity : Activity() {
                     joinRoom()
                 }
             } else {
+                // 恒久拒否後はダイアログが出ないので、設定へ直接飛べるようにする。
                 localMessage.text =
-                    "⚠ マイクの許可がないと声が届きません。設定 > アプリ > Kotori Call > 権限 > マイク を許可して、もう一度押してね"
+                    "⚠ マイクの許可がないと声が届きません。ここをタップして設定 > 権限 > マイク を許可して、もう一度押してね"
+                localMessage.setOnClickListener {
+                    try {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName")
+                            )
+                        )
+                    } catch (e: Exception) {
+                        toast("設定を開けませんでした。設定 > アプリ > Kotori Call > 権限 > マイク を許可してね")
+                    }
+                }
                 toast("マイク権限が必要です")
             }
         }

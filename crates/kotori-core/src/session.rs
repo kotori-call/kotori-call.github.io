@@ -53,6 +53,12 @@ pub struct CallSession {
     self_id: Option<PeerId>,
     room: Option<RoomCode>,
     peers: BTreeMap<PeerId, PeerInfo>,
+    /// 満員で受け付けられなかった相手（席が空いたら昇格させる）。
+    /// 同時入室競合で後着が退出した後、先着を永久に無視しないため。
+    /// bool は「後から入った自分が offer する相手か」（Joined 溢れ分）。
+    pending_peers: BTreeMap<PeerId, (PeerInfo, bool)>,
+    /// pending 中に届いた signal（昇格時に流す。上限付き）。
+    pending_signals: Vec<(PeerId, SignalPayload)>,
     muted: bool,
     sharing: bool,
     offer_rule: OfferRule,
@@ -141,6 +147,8 @@ impl CallSession {
         self.self_id = None;
         self.room = None;
         self.peers.clear();
+        self.pending_peers.clear();
+        self.pending_signals.clear();
         self.muted = false;
         self.sharing = false;
         ClientMessage::Leave
@@ -157,6 +165,8 @@ impl CallSession {
                 self.self_id = Some(peer_id);
                 self.room = Some(room);
                 self.peers.clear();
+                self.pending_peers.clear();
+                self.pending_signals.clear();
                 // 既定は後から入った自分が先行ピア全員へ offer。
                 // SmallerPeerId では ID の小さい側だけが offer する。
                 let mut actions = Vec::new();
@@ -164,12 +174,18 @@ impl CallSession {
                     // 人数上限の防御層: 輸送側（MQTT の同時入室競合等）で
                     // 上限を超えて届いても、mesh は最大人数までに抑える。
                     // 自分を含めて MAX_PEERS_PER_ROOM 人まで。
-                    if self.peers.len() >= MAX_PEERS_PER_ROOM.saturating_sub(1) {
-                        break;
-                    }
                     if Some(&peer.peer_id) == self.self_id.as_ref()
                         || self.peers.contains_key(&peer.peer_id)
+                        || self.pending_peers.contains_key(&peer.peer_id)
                     {
+                        continue;
+                    }
+                    if self.peers.len() >= MAX_PEERS_PER_ROOM.saturating_sub(1) {
+                        // 溢れ分は捨てず pending へ（席が空いたら昇格）。
+                        if self.pending_peers.len() < MAX_PEERS_PER_ROOM {
+                            self.pending_peers
+                                .insert(peer.peer_id.clone(), (peer, true));
+                        }
                         continue;
                     }
                     let to = peer.peer_id.clone();
@@ -184,13 +200,19 @@ impl CallSession {
             ServerMessage::PeerJoined { peer } => {
                 if Some(&peer.peer_id) == self.self_id.as_ref()
                     || self.peers.contains_key(&peer.peer_id)
-                    // 満員（自分含め上限）なら新規ピアは受け付けない。
-                    // 後着側は輸送側の再確認で自ら退出する想定で、
-                    // ここでは接続を作らないことで上限を守る。
-                    || self.peers.len() >= MAX_PEERS_PER_ROOM.saturating_sub(1)
                 {
                     return Vec::new();
                 }
+                if self.peers.len() >= MAX_PEERS_PER_ROOM.saturating_sub(1) {
+                    // 満員でも捨てない。同時入室競合で後着が退出すれば
+                    // 席が空くので、その時に昇格させる（上限は守る）。
+                    if self.pending_peers.len() < MAX_PEERS_PER_ROOM {
+                        self.pending_peers
+                            .insert(peer.peer_id.clone(), (peer, false));
+                    }
+                    return Vec::new();
+                }
+                self.pending_peers.remove(&peer.peer_id);
                 self.peers.insert(peer.peer_id.clone(), peer.clone());
                 // 既定は offer が相手（後から入った側）から来るので待つ。
                 // SmallerPeerId では自分の ID が小さい時だけ自分が offer する。
@@ -208,17 +230,56 @@ impl CallSession {
                 }
             }
             ServerMessage::PeerLeft { peer_id } => {
-                if self.peers.remove(&peer_id).is_some() {
-                    vec![SessionAction::ClosePeer { peer_id }]
-                } else {
-                    Vec::new()
+                self.pending_peers.remove(&peer_id);
+                self.pending_signals.retain(|(from, _)| from != &peer_id);
+                if self.peers.remove(&peer_id).is_none() {
+                    return Vec::new();
                 }
+                let mut actions = vec![SessionAction::ClosePeer { peer_id }];
+                // 席が空いたら pending を昇格させる。
+                while self.peers.len() < MAX_PEERS_PER_ROOM.saturating_sub(1) {
+                    let Some((id, (peer, offer_as_later_joiner))) = self.pending_peers.pop_first()
+                    else {
+                        break;
+                    };
+                    self.peers.insert(id.clone(), peer.clone());
+                    actions.push(SessionAction::PeerJoined { peer });
+                    let offer = match self.offer_rule {
+                        OfferRule::LaterJoiner => offer_as_later_joiner,
+                        OfferRule::SmallerPeerId => self.should_offer_to(&id),
+                    };
+                    if offer {
+                        actions.push(SessionAction::CreateOffer { to: id.clone() });
+                    }
+                    let mut rest = Vec::new();
+                    for (from, payload) in self.pending_signals.drain(..) {
+                        if from == id {
+                            actions.push(SessionAction::DeliverSignal { from, payload });
+                        } else {
+                            rest.push((from, payload));
+                        }
+                    }
+                    self.pending_signals = rest;
+                }
+                actions
             }
             ServerMessage::Signal { from, payload } => {
-                // 知らないピアからのシグナルは捨てる（退出済み等）。
                 if self.peers.contains_key(&from) {
                     vec![SessionAction::DeliverSignal { from, payload }]
+                } else if self.pending_peers.contains_key(&from)
+                    && self.pending_signals.len() < 64
+                    && self
+                        .pending_signals
+                        .iter()
+                        .filter(|(f, _)| f == &from)
+                        .count()
+                        < 16
+                {
+                    // 満員で保留中の相手の offer/ICE は昇格時まで保持する。
+                    self.pending_signals.push((from, payload));
+                    Vec::new()
                 } else {
+                    // 知らないピアからのシグナルは捨てる（退出済み等）。
                     Vec::new()
                 }
             }
@@ -232,7 +293,13 @@ impl CallSession {
                     peer.sharing = sharing;
                     vec![SessionAction::PeerStateChanged { peer: peer.clone() }]
                 }
-                None => Vec::new(),
+                None => {
+                    if let Some((peer, _)) = self.pending_peers.get_mut(&peer_id) {
+                        peer.muted = muted;
+                        peer.sharing = sharing;
+                    }
+                    Vec::new()
+                }
             },
             ServerMessage::Error { message, .. } => {
                 vec![SessionAction::ShowError { message }]
@@ -437,6 +504,46 @@ mod tests {
             peers: many,
         });
         assert_eq!(session.peer_count(), MAX_PEERS_PER_ROOM - 1);
+    }
+
+    #[test]
+    fn pending_peer_promoted_when_seat_frees() {
+        // 満員で保留した相手は、席が空いたら保留 signal ごと昇格する。
+        let mut session = CallSession::new();
+        session.set_offer_rule(OfferRule::SmallerPeerId);
+        let existing: Vec<PeerInfo> = (0..MAX_PEERS_PER_ROOM - 1)
+            .map(|i| peer(&format!("peer-{i}"), "友達"))
+            .collect();
+        session.handle(ServerMessage::Joined {
+            peer_id: "me".into(),
+            room: RoomCode::parse("KOTORI").unwrap(),
+            peers: existing,
+        });
+        assert!(session
+            .handle(ServerMessage::PeerJoined {
+                peer: peer("zz-waiting", "待機中"),
+            })
+            .is_empty());
+        let offer = SignalPayload::Offer { sdp: "v=0".into() };
+        assert!(session
+            .handle(ServerMessage::Signal {
+                from: "zz-waiting".into(),
+                payload: offer.clone(),
+            })
+            .is_empty());
+        // 保留中に退出した相手は昇格しない（別ケースで確認済み経路）。
+        let actions = session.handle(ServerMessage::PeerLeft {
+            peer_id: "peer-0".into(),
+        });
+        assert_eq!(session.peer_count(), MAX_PEERS_PER_ROOM - 1);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SessionAction::PeerJoined { peer } if peer.peer_id == "zz-waiting"
+        )));
+        assert!(actions.contains(&SessionAction::DeliverSignal {
+            from: "zz-waiting".into(),
+            payload: offer,
+        }));
     }
 
     #[test]
