@@ -813,12 +813,11 @@ fn mic_guidance(error: &str) -> String {
     )
 }
 
-/// 表示名を検証する。前後の空白を除いて空なら None
-/// （空白だけの名前で入室して、友達側で誰か分からなくなるのを防ぐ）。
+/// 表示名を決める。空欄ならブラウザ版と同じ「テスト」で入室する。
 fn validate_display_name(raw: &str) -> Option<String> {
     let name = raw.trim();
     if name.is_empty() {
-        None
+        Some("テスト".to_string())
     } else {
         Some(name.to_string())
     }
@@ -1788,7 +1787,7 @@ impl eframe::App for KotoriApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.display_name)
                         .id(egui::Id::new("kotori-display-name"))
-                        .hint_text("例: あお（友達に表示される名前）")
+                        .hint_text("テスト")
                         .desired_width(f32::INFINITY),
                 );
             });
@@ -2481,10 +2480,10 @@ mod tests {
     }
 
     #[test]
-    fn validate_display_name_trims_and_rejects_blank() {
-        assert_eq!(validate_display_name(""), None);
-        assert_eq!(validate_display_name("   "), None);
-        assert_eq!(validate_display_name("　"), None);
+    fn validate_display_name_trims_and_defaults_blank_to_test() {
+        assert_eq!(validate_display_name(""), Some("テスト".to_string()));
+        assert_eq!(validate_display_name("   "), Some("テスト".to_string()));
+        assert_eq!(validate_display_name("　"), Some("テスト".to_string()));
         assert_eq!(validate_display_name(" あお "), Some("あお".to_string()));
     }
 

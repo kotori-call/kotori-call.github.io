@@ -87,7 +87,7 @@ struct ContentView: View {
         card {
             VStack(alignment: .leading, spacing: 12) {
                 fieldLabel("表示名")
-                TextField("名前（友達に見えるよ）", text: $model.displayName)
+                TextField("テスト", text: $model.displayName)
                     .textFieldStyle(KotoriFieldStyle())
                 Button("招待文を貼り付け（サーバーとコードを自動入力）") {
                     model.pasteInvite()

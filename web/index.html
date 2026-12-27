@@ -88,7 +88,12 @@
 const PUBLIC_URL = "mqtts://broker.emqx.io:8084/mqtt";
 const MAX_PEERS = 8;
 const $ = id => document.getElementById(id);
-const notice = msg => { $("notice").textContent = msg || ""; };
+// エラーは赤、成功・キャンセルなどの穏やかな知らせは緑で出す
+const notice = (msg, gentle) => {
+  const el=$("notice");
+  el.textContent = msg || "";
+  el.style.color = gentle ? "var(--green-d)" : "";
+};
 
 // ---------- 招待文 ----------
 function normalizeText(t){return t.replace(/[\u200b-\u200d\u2060\ufeff\u00ad]/g,"").replace(/\u3000/g," ")
@@ -370,7 +375,7 @@ const state={
   peers:new Map(), // id -> {info,pc,audioEl,videoEl,li,analyser,restartAttempts,isOfferer}
   micStream:null,micTrack:null,screenStream:null,screenTrack:null,
   muted:false,sharing:false,joined:false,leaving:false,reconnectAttempt:0,reconnectTimer:null,
-  audioCtx:null,ice:null
+  audioCtx:null,dummyAudioCtx:null,ice:null
 };
 
 async function ensureMic(){
@@ -523,18 +528,62 @@ function attachZoom(frame,video,isEnabled){
   return {reset,clamp:clampPan};
 }
 
+// 交渉時点でトラックが無いと SDP に msid/ssrc が載らず、後から
+// replaceTrack で送り始めた RTP は「未宣言SSRC」になる。Chrome同士は
+// mid で拾えるが、ネイティブ版（webrtc-rs）は未宣言SSRCを RID 拡張が
+// 無いと捨てるため、画面共有が相手に一切届かなくなる（NO INPUT SIGNAL）。
+// そこで実トラックが無い間は無音・無映像のダミートラックを付けて
+// SSRC を宣言しておき、共有開始は同じSSRCのまま replaceTrack する。
+function dummyVideoTrack(){
+  try{
+    const canvas=document.createElement("canvas");
+    canvas.width=320; canvas.height=180;
+    const track=canvas.captureStream(0).getVideoTracks()[0]||null;
+    if(track)track.enabled=false; // 黒画面フレームも送らない
+    return track;
+  }catch{return null;}
+}
+function dummyAudioTrack(){
+  try{
+    state.dummyAudioCtx=state.dummyAudioCtx
+      ||new (window.AudioContext||window.webkitAudioContext)();
+    const track=state.dummyAudioCtx.createMediaStreamDestination()
+      .stream.getAudioTracks()[0]||null;
+    if(track)track.enabled=false;
+    return track;
+  }catch{return null;}
+}
+
 async function createPeer(info){
   if(state.peers.has(info.peer_id))return state.peers.get(info.peer_id);
   const pc=new RTCPeerConnection({iceServers:state.ice});
-  const peer={info,pc,isOfferer:state.myId<info.peer_id,restartAttempts:0,analyser:null};
+  const peer={info,pc,isOfferer:state.myId<info.peer_id,restartAttempts:0,analyser:null,dummyTracks:[]};
   state.peers.set(info.peer_id,peer);
-  // 音声・画面の送受信枠を最初から用意（共有開始は replaceTrack で済む）
-  const audioTx=pc.addTransceiver(state.micTrack||"audio",{direction:"sendrecv"});
-  const videoTx=pc.addTransceiver(state.screenTrack||"video",{direction:"sendrecv"});
+  // 音声・画面の送受信枠を最初から用意（共有開始は replaceTrack で済む）。
+  // 実トラックが無い枠にはダミーを付けて SSRC を宣言する（上記コメント参照）。
+  const audioTrack=state.micTrack||dummyAudioTrack();
+  const videoTrack=state.screenTrack||dummyVideoTrack();
+  if(audioTrack&&audioTrack!==state.micTrack)peer.dummyTracks.push(audioTrack);
+  if(videoTrack&&videoTrack!==state.screenTrack)peer.dummyTracks.push(videoTrack);
+  const audioTx=pc.addTransceiver(audioTrack||"audio",{direction:"sendrecv"});
+  const videoTx=pc.addTransceiver(videoTrack||"video",{direction:"sendrecv"});
   peer.audioSender=audioTx.sender; peer.videoSender=videoTx.sender;
-  try{ // ネイティブ版は H.264 のみ
-    const codecs=RTCRtpReceiver.getCapabilities("video").codecs
+  try{ // ネイティブ版は H.264（OpenH264で復号できるBaseline）だけ
+    let codecs=RTCRtpReceiver.getCapabilities("video").codecs
       .filter(c=>/H264/i.test(c.mimeType));
+    const fmtp=c=>c.sdpFmtpLine||"";
+    // packetization-mode=1（FU-A分割可）を優先。mode=0 は大きな
+    // キーフレームを1パケットに収める必要があり画面共有で詰まる。
+    const mode1=codecs.filter(c=>/packetization-mode=1/.test(fmtp(c)));
+    if(mode1.length)codecs=mode1;
+    // Baseline（profile 42xx）を優先し、あれば High 等は外す
+    // （ネイティブ側 OpenH264 は High profile を復号できない）。
+    const baseline=codecs.filter(c=>/profile-level-id=42/i.test(fmtp(c)));
+    if(baseline.length)codecs=baseline;
+    // 42001f（Constrained Baseline）を 42e01f より前に
+    codecs.sort((a,b)=>
+      (/profile-level-id=4200/i.test(fmtp(b))?1:0)
+      -(/profile-level-id=4200/i.test(fmtp(a))?1:0));
     if(codecs.length&&videoTx.setCodecPreferences)videoTx.setCodecPreferences(codecs);
   }catch{}
   pc.onicecandidate=ev=>{
@@ -616,6 +665,7 @@ async function handleSignal(from,payload){
 function removePeer(id){
   const p=state.peers.get(id); if(!p)return;
   try{p.pc.close();}catch{}
+  for(const t of p.dummyTracks||[])try{t.stop();}catch{}
   if(p.figure)p.figure.remove();
   state.peers.delete(id); renderPeers();
 }
@@ -669,10 +719,10 @@ function inviteText(){
   return `Kotori Callで話そう🐦 サーバー: ${state.server} ルームコード: ${state.code}`;
 }
 async function copyText(text,msg){
-  try{await navigator.clipboard.writeText(text);notice(msg);}
+  try{await navigator.clipboard.writeText(text);notice(msg,true);}
   catch{
     const ta=document.createElement("textarea");ta.value=text;document.body.appendChild(ta);
-    ta.select();document.execCommand("copy");ta.remove();notice(msg);
+    ta.select();document.execCommand("copy");ta.remove();notice(msg,true);
   }
 }
 function updateShareButton(){
@@ -706,17 +756,30 @@ $("mute").onclick=async()=>{
 };
 $("share").onclick=async()=>{
   if(state.sharing){stopShare();return;}
+  notice(""); // 前回の失敗表示を残さない
   try{
     state.screenStream=await navigator.mediaDevices.getDisplayMedia({
       video:{frameRate:{ideal:30,max:60}},audio:false});
   }catch(e){
-    notice("画面共有を始められなかったよ: "+e.message);return;
+    // 共有ピッカーのキャンセルはエラーではなく穏やかに伝える
+    if(e&&(e.name==="NotAllowedError"||e.name==="AbortError"))
+      notice("画面共有はキャンセルしたよ。共有したくなったらもう一度押してね",true);
+    else
+      notice("画面共有を始められなかったよ: "+(e&&e.message?e.message:e));
+    return;
   }
   state.screenTrack=state.screenStream.getVideoTracks()[0];
   state.screenTrack.onended=()=>stopShare();
-  for(const p of state.peers.values())p.videoSender.replaceTrack(state.screenTrack);
+  try{
+    await Promise.all([...state.peers.values()]
+      .map(p=>p.videoSender.replaceTrack(state.screenTrack)));
+  }catch(e){
+    notice("画面共有を始められなかったよ: "+(e&&e.message?e.message:e));
+    stopShare(); return;
+  }
   state.sharing=true;
   if(state.sig)state.sig.setSharing(true);
+  notice(""); // 成功したらエラー表示は消す
   updateShareButton(); renderPeers();
 };
 function stopShare(){
@@ -734,7 +797,7 @@ $("leave").onclick=()=>{
   clearPeers();
   $("room").classList.add("hidden");
   $("lobby").classList.remove("hidden");
-  notice("退出したよ。またね🐦");
+  notice("退出したよ。またね🐦",true);
 };
 window.addEventListener("beforeunload",()=>{if(state.sig&&state.joined)state.sig.leave();});
 
@@ -742,7 +805,7 @@ window.addEventListener("beforeunload",()=>{if(state.sig&&state.joined)state.sig
 const params=new URLSearchParams(location.search);
 if(params.get("code")){
   $("invite").value=`Kotori Callで話そう🐦 サーバー: ${PUBLIC_URL} ルームコード: ${params.get("code")}`;
-  notice("招待リンクだよ。表示名を入れて「部屋に入る」を押してね");
+  notice("招待リンクだよ。表示名を入れて「部屋に入る」を押してね",true);
 }
 </script>
 </body>

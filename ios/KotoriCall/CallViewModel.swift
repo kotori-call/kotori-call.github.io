@@ -57,13 +57,10 @@ final class CallViewModel: ObservableObject {
     func join() {
         // 接続中・退出中・入室中の二重入室を止める（join/leave 直列化）。
         guard !isInRoom, !isConnecting, !isLeaving else { return }
-        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = trimmedName.isEmpty ? "テスト" : trimmedName
         let server = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let code = roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard !name.isEmpty else {
-            message = "表示名を入れてね"
-            return
-        }
         guard server.hasPrefix("ws://") || server.hasPrefix("wss://")
             || server.hasPrefix("mqtt://") || server.hasPrefix("mqtts://")
         else {

@@ -31,7 +31,10 @@ use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
-use webrtc::rtp_transceiver::rtp_codec::{RTCRtpCodecCapability, RTPCodecType};
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
+use webrtc::rtp_transceiver::RTCPFeedback;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 
@@ -777,11 +780,114 @@ async fn wait_or_leave(
     }
 }
 
+/// 使うコーデックだけを登録する（音声Opus / 画面H.264）。
+///
+/// `register_default_codecs` は VP8/VP9/AV1/H265 も登録し、offer では
+/// VP8 が先頭に来る。ブラウザ側が setCodecPreferences で H.264 に
+/// 絞れていない場合（未対応ブラウザ等）、VP8 で交渉が成立してしまい、
+/// H.264 しか送れない・復号できないネイティブ側と映像が通らなくなる。
+/// 登録自体を絞れば、どの相手でも Opus/H.264 でしか交渉しない。
+/// ペイロードタイプと H.264 の fmtp 変種は既定登録と同じ値を保つ。
+fn register_kotori_codecs(media_engine: &mut MediaEngine) -> Result<(), String> {
+    media_engine
+        .register_codec(
+            RTCRtpCodecParameters {
+                capability: RTCRtpCodecCapability {
+                    mime_type: MIME_TYPE_OPUS.to_owned(),
+                    clock_rate: 48_000,
+                    channels: 2,
+                    sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+                    ..Default::default()
+                },
+                payload_type: 111,
+                ..Default::default()
+            },
+            RTPCodecType::Audio,
+        )
+        .map_err(|e| e.to_string())?;
+
+    let video_rtcp_feedback = vec![
+        RTCPFeedback {
+            typ: "goog-remb".to_owned(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: "ccm".to_owned(),
+            parameter: "fir".to_owned(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: String::new(),
+        },
+        RTCPFeedback {
+            typ: "nack".to_owned(),
+            parameter: "pli".to_owned(),
+        },
+    ];
+    // 先頭が最優先: OpenH264 が送受できる Constrained Baseline
+    // (42001f) + packetization-mode=1。残りは相手がそれしか
+    // 出せない場合の受け皿（42e01f / mode=0 / High profile）。
+    for (payload_type, fmtp) in [
+        (
+            102,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f",
+        ),
+        (
+            125,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+        ),
+        (
+            127,
+            "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f",
+        ),
+        (
+            108,
+            "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f",
+        ),
+        (
+            123,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032",
+        ),
+        (
+            118,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640028",
+        ),
+        (
+            119,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640029",
+        ),
+        (
+            120,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64002a",
+        ),
+        (
+            121,
+            "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640033",
+        ),
+    ] {
+        media_engine
+            .register_codec(
+                RTCRtpCodecParameters {
+                    capability: RTCRtpCodecCapability {
+                        mime_type: MIME_TYPE_H264.to_owned(),
+                        clock_rate: 90_000,
+                        sdp_fmtp_line: fmtp.to_owned(),
+                        rtcp_feedback: video_rtcp_feedback.clone(),
+                        ..Default::default()
+                    },
+                    payload_type,
+                    ..Default::default()
+                },
+                RTPCodecType::Video,
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn build_api() -> Result<webrtc::api::API, String> {
     let mut media_engine = MediaEngine::default();
-    media_engine
-        .register_default_codecs()
-        .map_err(|e| e.to_string())?;
+    register_kotori_codecs(&mut media_engine)?;
     let registry = register_default_interceptors(Registry::new(), &mut media_engine)
         .map_err(|e| e.to_string())?;
     // mDNS 候補は名前解決できない環境で接続を遅らせるため無効化し、
@@ -986,14 +1092,21 @@ async fn create_peer(
 
     let events_track = events.clone();
     let from = peer_id.clone();
+    let pc_pli = pc.clone();
     pc.on_track(Box::new(move |track, _, _| {
         let events = events_track.clone();
         let from = from.clone();
+        let pc_pli = pc_pli.clone();
         Box::pin(async move {
             tokio::spawn(async move {
                 let mut opus_dec = OpusDecoder::new().ok();
                 let mut depacketizer = H264Depacketizer::new();
                 let mut speaking = SpeakingDetector::new();
+                // ブラウザの画面共有はキーフレーム間隔が長く、参加直後や
+                // IDR喪失時にいつまでも復号できないことがある。IDRを
+                // 見るまでは PLI でキーフレームを要求する（2秒間隔）。
+                let mut seen_idr = false;
+                let mut last_pli_at: Option<Instant> = None;
                 while let Ok((packet, _)) = track.read_rtp().await {
                     match track.kind() {
                         RTPCodecType::Audio => {
@@ -1021,12 +1134,34 @@ async fn create_peer(
                                 packet.header.timestamp,
                                 packet.header.marker,
                             ) {
+                                if media::annexb_has_idr(&annexb) {
+                                    seen_idr = true;
+                                }
                                 if events.capacity() > 32 {
                                     let _ = events.try_send(CallEvent::RemoteVideo {
                                         from: from.clone(),
                                         annexb,
                                     });
                                 }
+                            }
+                            if !seen_idr
+                                && last_pli_at
+                                    .map_or(true, |at| at.elapsed() >= Duration::from_secs(2))
+                            {
+                                last_pli_at = Some(Instant::now());
+                                let pli = rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication {
+                                    sender_ssrc: 0,
+                                    media_ssrc: track.ssrc(),
+                                };
+                                let pc_pli = pc_pli.clone();
+                                tokio::spawn(async move {
+                                    let _ = pc_pli
+                                        .write_rtcp(&[Box::new(pli)
+                                            as Box<
+                                                dyn rtcp::packet::Packet + Send + Sync,
+                                            >])
+                                        .await;
+                                });
                             }
                         }
                         _ => {}
@@ -1181,6 +1316,193 @@ async fn send_signal(out_tx: &mpsc::Sender<ClientMessage>, to: &PeerId, payload:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Chrome ブラウザ版の offer 形式（音声はマイク宣言済み、映像は
+    /// H.264 のみ）。`declare_video_ssrc` が false の形は、トラック無しで
+    /// 交渉した旧ブラウザ版の SDP で、映像の msid/ssrc が無い。
+    fn chrome_like_offer(declare_video_ssrc: bool) -> String {
+        let video_msid = if declare_video_ssrc {
+            "a=msid:dummystream dummytrack\r\n"
+        } else {
+            ""
+        };
+        let video_ssrc = if declare_video_ssrc {
+            "a=ssrc:2222222222 cname:chromecname\r\n\
+             a=ssrc:2222222222 msid:dummystream dummytrack\r\n"
+        } else {
+            ""
+        };
+        format!(
+            "v=0\r\n\
+             o=- 4611731400430051336 2 IN IP4 127.0.0.1\r\n\
+             s=-\r\n\
+             t=0 0\r\n\
+             a=group:BUNDLE 0 1\r\n\
+             a=extmap-allow-mixed\r\n\
+             a=msid-semantic: WMS micstream\r\n\
+             m=audio 9 UDP/TLS/RTP/SAVPF 111 63 9 0 8 126\r\n\
+             c=IN IP4 0.0.0.0\r\n\
+             a=rtcp:9 IN IP4 0.0.0.0\r\n\
+             a=ice-ufrag:abcd\r\n\
+             a=ice-pwd:abcdefghijklmnopqrstuv\r\n\
+             a=ice-options:trickle\r\n\
+             a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
+             a=setup:actpass\r\n\
+             a=mid:0\r\n\
+             a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+             a=sendrecv\r\n\
+             a=msid:micstream mictrack\r\n\
+             a=rtcp-mux\r\n\
+             a=rtcp-rsize\r\n\
+             a=rtpmap:111 opus/48000/2\r\n\
+             a=fmtp:111 minptime=10;useinbandfec=1\r\n\
+             a=rtpmap:63 red/48000/2\r\n\
+             a=fmtp:63 111/111\r\n\
+             a=rtpmap:9 G722/8000\r\n\
+             a=rtpmap:0 PCMU/8000\r\n\
+             a=rtpmap:8 PCMA/8000\r\n\
+             a=rtpmap:126 telephone-event/48000\r\n\
+             a=ssrc:1111111111 cname:chromecname\r\n\
+             a=ssrc:1111111111 msid:micstream mictrack\r\n\
+             m=video 9 UDP/TLS/RTP/SAVPF 102 104 105 106\r\n\
+             c=IN IP4 0.0.0.0\r\n\
+             a=rtcp:9 IN IP4 0.0.0.0\r\n\
+             a=ice-ufrag:abcd\r\n\
+             a=ice-pwd:abcdefghijklmnopqrstuv\r\n\
+             a=ice-options:trickle\r\n\
+             a=fingerprint:sha-256 00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF\r\n\
+             a=setup:actpass\r\n\
+             a=mid:1\r\n\
+             a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\n\
+             a=sendrecv\r\n\
+             {video_msid}\
+             a=rtcp-mux\r\n\
+             a=rtcp-rsize\r\n\
+             a=rtpmap:102 H264/90000\r\n\
+             a=rtcp-fb:102 nack pli\r\n\
+             a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f\r\n\
+             a=rtpmap:104 H264/90000\r\n\
+             a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f\r\n\
+             a=rtpmap:105 H264/90000\r\n\
+             a=fmtp:105 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n\
+             a=rtpmap:106 H264/90000\r\n\
+             a=fmtp:106 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f\r\n\
+             {video_ssrc}"
+        )
+    }
+
+    async fn make_test_peer() -> PeerConn {
+        let api = Arc::new(build_api().unwrap());
+        let config = CallConfig {
+            ice_servers: vec![],
+            ..Default::default()
+        };
+        let (ice_tx, _ice_rx) = mpsc::channel(16);
+        let (failed_tx, _failed_rx) = mpsc::channel(16);
+        let (connected_tx, _connected_rx) = mpsc::channel(16);
+        let (disconnected_tx, _disconnected_rx) = mpsc::channel(16);
+        let notify = PeerNotify {
+            ice_failed: failed_tx,
+            connected: connected_tx,
+            disconnected: disconnected_tx,
+        };
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        create_peer(
+            &api,
+            &config,
+            &"p-browser".to_string(),
+            &ice_tx,
+            &notify,
+            &event_tx,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn video_section(sdp: &str) -> &str {
+        sdp.split("m=video").nth(1).expect("video m-line")
+    }
+
+    /// ネイティブ→ブラウザ方向: offer は Opus/H.264 だけで、
+    /// VP8 等が先に来てブラウザに選ばれることがない。
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_offer_is_opus_and_h264_only() {
+        let peer = make_test_peer().await;
+        let offer = peer.pc.create_offer(None).await.unwrap();
+        let video = video_section(&offer.sdp);
+        assert!(video.contains("H264/90000"), "{video}");
+        for codec in ["VP8", "VP9", "AV1", "H265", "ulpfec"] {
+            assert!(!video.contains(codec), "{codec} が offer にある: {video}");
+        }
+        // 最初の映像コーデックは Constrained Baseline + mode=1
+        let first_rtpmap = video
+            .lines()
+            .find(|l| l.starts_with("a=rtpmap:"))
+            .expect("rtpmap");
+        assert_eq!(first_rtpmap, "a=rtpmap:102 H264/90000");
+        assert!(video.contains("packetization-mode=1;profile-level-id=42001f"));
+        assert!(video.contains("a=sendrecv"));
+        assert!(video.contains("a=ssrc:"), "映像SSRCが宣言されていない");
+        let audio = offer.sdp.split("m=video").next().unwrap();
+        assert!(audio.contains("opus/48000/2"));
+        for codec in ["G722", "PCMU", "PCMA"] {
+            assert!(!audio.contains(codec), "{codec} が offer にある");
+        }
+        let _ = peer.pc.close().await;
+    }
+
+    /// ブラウザ→ネイティブ方向: Chrome形式の offer（映像は H.264 のみ、
+    /// ダミートラックでSSRC宣言済み）への answer は、映像 m-line が
+    /// H.264 (pt102, Baseline, mode=1) 先頭・sendrecv・mid:1 になる。
+    /// 受信トラックの登録自体は DTLS 接続後に行われるため、ここでは
+    /// SDP 交渉の成立までを検証する（メディア実証は tests/call.rs）。
+    #[tokio::test(flavor = "current_thread")]
+    async fn browser_offer_answers_h264_sendrecv() {
+        let peer = make_test_peer().await;
+        peer.pc
+            .set_remote_description(RTCSessionDescription::offer(chrome_like_offer(true)).unwrap())
+            .await
+            .unwrap();
+        let answer = peer.pc.create_answer(None).await.unwrap();
+        peer.pc.set_local_description(answer.clone()).await.unwrap();
+        let video = video_section(&answer.sdp);
+        assert!(video.starts_with(" 9 UDP/TLS/RTP/SAVPF 102"), "{video}");
+        assert!(video.contains("a=sendrecv"), "{video}");
+        assert!(video.contains("a=mid:1"), "{video}");
+        assert!(video.contains("a=ssrc:"), "映像SSRCが宣言されていない");
+        // transceiver の対応付け: mid 0=audio / 1=video、どちらも sendrecv
+        let transceivers = peer.pc.get_transceivers().await;
+        assert_eq!(transceivers.len(), 2);
+        for t in &transceivers {
+            assert_eq!(
+                t.current_direction(),
+                webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection::Sendrecv
+            );
+        }
+        let _ = peer.pc.close().await;
+    }
+
+    /// 画面共有不通の回帰ガード: ブラウザ版は交渉時点で実トラックが
+    /// 無い枠にダミートラックを付けて SSRC を宣言しなければならず
+    /// （未宣言SSRCのRTPは webrtc-rs が捨てる）、共有成功時に
+    /// エラー表示を消し、キャンセルは穏やかに伝えなければならない。
+    #[test]
+    fn web_client_declares_ssrc_and_clears_share_error() {
+        let html = include_str!("../../../web/index.html");
+        assert!(html.contains("dummyVideoTrack"), "映像ダミートラックが無い");
+        assert!(html.contains("dummyAudioTrack"), "音声ダミートラックが無い");
+        assert!(html.contains("captureStream(0)"));
+        assert!(
+            html.contains("addTransceiver(videoTrack||\"video\""),
+            "映像枠にトラックを付けず交渉している"
+        );
+        assert!(
+            html.contains("addTransceiver(audioTrack||\"audio\""),
+            "音声枠にトラックを付けず交渉している"
+        );
+        assert!(html.contains("notice(\"\"); // 成功したらエラー表示は消す"));
+        assert!(html.contains("画面共有はキャンセルしたよ"));
+    }
 
     #[test]
     fn reconnect_delay_backs_off_and_caps() {

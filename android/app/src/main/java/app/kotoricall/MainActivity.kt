@@ -251,7 +251,7 @@ class MainActivity : Activity() {
             setSingleLine(true)
         }
         nameInput = EditText(this).apply {
-            hint = "表示名"
+            hint = "テスト"
             setSingleLine(true)
         }
         pasteInviteButton = Button(this).apply {
@@ -887,7 +887,7 @@ class MainActivity : Activity() {
         val serverUrl = serverInput.text.toString().trim()
         val roomCode = normalizeRoomCode(roomInput.text.toString())
         roomInput.setText(roomCode)
-        val displayName = nameInput.text.toString().trim().ifEmpty { "ゲスト" }
+        val displayName = nameInput.text.toString().trim().ifEmpty { "テスト" }
         joining = true
         updateButtons()
         // 音声のみ通話でも前面サービス（microphone）を入室時から開始する。

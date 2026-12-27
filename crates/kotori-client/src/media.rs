@@ -318,6 +318,33 @@ impl H264Depacketizer {
     }
 }
 
+/// Annex B の中に IDR（キーフレーム、NAL type 5）があるか。
+/// 相手ブラウザへ PLI（キーフレーム要求）を送るべきかの判定に使う。
+pub fn annexb_has_idr(annexb: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 3 < annexb.len() {
+        if annexb[i] == 0 && annexb[i + 1] == 0 && annexb[i + 2] == 1 {
+            if annexb[i + 3] & 0x1f == 5 {
+                return true;
+            }
+            i += 3;
+        } else if i + 4 < annexb.len()
+            && annexb[i] == 0
+            && annexb[i + 1] == 0
+            && annexb[i + 2] == 0
+            && annexb[i + 3] == 1
+        {
+            if annexb[i + 4] & 0x1f == 5 {
+                return true;
+            }
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 /// SDP に音声32kbps・映像ビットレート上限を書き込む。
 /// Opus の fmtp に maxaveragebitrate、映像 m= セクションに b=AS を足す。
 pub fn munge_sdp(sdp: &str, profile: ScreenShareProfile) -> String {
@@ -457,6 +484,18 @@ mod tests {
         assert!(dep.push(&first, 100, false).is_none());
         let au = dep.push(&second, 100, true).unwrap();
         assert_eq!(au, vec![0, 0, 0, 1, 0x65, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn annexb_idr_detection() {
+        // SPS(7) + PPS(8) + IDR(5)
+        assert!(annexb_has_idr(&[
+            0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x88
+        ]));
+        // 非IDRスライス(1)だけ
+        assert!(!annexb_has_idr(&[0, 0, 0, 1, 0x41, 0x9a, 0, 0, 1, 0x41]));
+        assert!(!annexb_has_idr(&[]));
+        assert!(!annexb_has_idr(&[0, 0, 1]));
     }
 
     #[test]
