@@ -42,8 +42,11 @@ const MIN_SCREEN_INTERVAL: Duration = Duration::from_millis(16);
 const NO_INPUT_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
 /// チャットログの保持件数（最新50件）。Activity再生成でもRust側から復元できる。
 const MAX_CHAT_LINES: usize = 50;
-/// 1件のチャット本文の上限（文字数）。共通側の検証に加えた表示側の防御。
-const MAX_CHAT_CHARS: usize = 500;
+/// 1件のチャット本文の上限（文字数）。共通側（200文字）と揃える。
+const MAX_CHAT_CHARS: usize = 200;
+/// エラー表示（note）を残す時間。過ぎたら古いエラーとして消す
+/// （再接続中などの状態表示は消さない。iOS版と揃える）。
+const ERROR_NOTE_TTL: Duration = Duration::from_secs(15);
 
 /// イベント受信タスクと JNI 関数で共有する状態。
 struct Shared {
@@ -53,6 +56,8 @@ struct Shared {
     generation: u64,
     /// 接続中・接続失敗・切断などの一言。入室中は空かエラー文。
     note: String,
+    /// note を設定した時刻（エラー表示の期限切れ判定用）。
+    note_since: Option<Instant>,
     joined: bool,
     self_id: String,
     /// 入室時に確定した自分の表示名（「テスト（自分）」表示用）。
@@ -96,6 +101,7 @@ impl Shared {
         Self {
             generation: 0,
             note: String::new(),
+            note_since: None,
             joined: false,
             self_id: String::new(),
             self_name: String::new(),
@@ -122,8 +128,29 @@ impl Shared {
 
     /// 表示・接続状態を初期化する。世代番号は照合用なので保持する。
     /// NO INPUT SIGNAL の状態もここで必ずリセットする（入退室時）。
+    fn set_note(&mut self, note: String) {
+        self.note_since = if note.is_empty() {
+            None
+        } else {
+            Some(Instant::now())
+        };
+        self.note = note;
+    }
+
+    /// 表示すべき note。エラー表示は一定時間で古いものとして消す。
+    fn visible_note(&self) -> &str {
+        if self.note.starts_with("エラー") {
+            if let Some(since) = self.note_since {
+                if since.elapsed() >= ERROR_NOTE_TTL {
+                    return "";
+                }
+            }
+        }
+        &self.note
+    }
+
     fn reset(&mut self, note: &str) {
-        self.note = note.to_string();
+        self.set_note(note.to_string());
         self.joined = false;
         self.self_id.clear();
         self.self_name.clear();
@@ -239,18 +266,28 @@ impl Shared {
     /// チャット1件をログへ足す。空・空白だけは捨て、長すぎる本文は切る。
     /// 改行は1件が複数行に見えて紛らわしいので空白へ寄せる。
     fn push_chat(&mut self, display_name: &str, text: &str) {
+        // 制御文字（改行含む）を除去して相手側表示と揃える。
         let text: String = text
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
             .trim()
             .chars()
-            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
             .take(MAX_CHAT_CHARS)
             .collect();
         let text = text.trim();
         if text.is_empty() {
             return;
         }
-        let name = display_name.trim();
-        let name = if name.is_empty() { "テスト" } else { name };
+        let name: String = display_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(32)
+            .collect();
+        let name = if name.is_empty() { "テスト" } else { &name };
         self.chat_log.push_back(format!("{name}: {text}"));
         while self.chat_log.len() > MAX_CHAT_LINES {
             self.chat_log.pop_front();
@@ -268,15 +305,16 @@ impl Shared {
             || self.note.contains("切断されました")
         {
             self.note.clear();
+            self.note_since = None;
         }
     }
 
     fn status_text(&self) -> String {
         if !self.joined {
-            return if self.note.is_empty() {
+            return if self.visible_note().is_empty() {
                 "未接続".to_string()
             } else {
-                self.note.clone()
+                self.visible_note().to_string()
             };
         }
         let mut text = format!("入室中（参加者{}人）", self.peers.len() + 1);
@@ -328,8 +366,8 @@ impl Shared {
         if self.peers.is_empty() {
             text.push_str("\n相手の入室待ち");
         }
-        if !self.note.is_empty() {
-            text.push_str(&format!("\n{}", self.note));
+        if !self.visible_note().is_empty() {
+            text.push_str(&format!("\n{}", self.visible_note()));
         }
         text
     }
@@ -418,7 +456,7 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                 shared.self_level = 0.0;
                 shared.speaking.clear();
                 shared.connected.clear();
-                shared.note.clear();
+                shared.set_note(String::new());
                 shared.refresh_screen_owner();
             }
             CallEvent::PeerJoined(peer) => {
@@ -515,7 +553,7 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                 let Some(mut shared) = lock_shared_current(generation) else {
                     break;
                 };
-                shared.note = format!("エラー: {message}");
+                shared.set_note(format!("エラー: {message}"));
             }
             CallEvent::SelfLevel(level) => {
                 let Some(mut shared) = lock_shared_current(generation) else {
@@ -533,9 +571,9 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                 shared.self_speaking = false;
                 shared.self_level = 0.0;
                 shared.connected.clear();
-                shared.note = format!(
+                shared.set_note(format!(
                     "切断されました。自動で再接続します…（{attempt}回目、{delay_secs}秒後）"
-                );
+                ));
             }
             CallEvent::Disconnected(reason) => {
                 let Some(mut shared) = lock_shared_current(generation) else {
@@ -646,7 +684,7 @@ fn join_room_blocking(server_url: &str, room_code: &str, display_name: &str) -> 
         shared.self_id = handle.peer_id.clone();
         shared.self_name = display_name.trim().to_string();
         shared.peers = handle.peers.clone();
-        shared.note.clear();
+        shared.set_note(String::new());
         shared.refresh_screen_owner();
     }
     // CallHandle のコマンド用ハンドルは保持したまま、イベント受信だけ取り出す。
@@ -1107,14 +1145,14 @@ mod tests {
         assert_eq!(shared.chat_log.len(), MAX_CHAT_LINES);
         assert_eq!(shared.chat_log.front().unwrap(), "あお: メッセージ10");
         assert_eq!(shared.chat_log.back().unwrap(), "あお: メッセージ59");
-        // 空文は入らず、改行は空白に寄る。自分の分も同じ経路で入る。
+        // 空文は入らず、改行は制御文字として除去される（他プラットフォームと統一）。
         let revision = shared.chat_revision;
         shared.push_chat("あお", "   ");
         assert_eq!(shared.chat_revision, revision);
         shared.push_chat("テスト（自分）", "やっほー\n🐦");
         assert_eq!(
             shared.chat_log.back().unwrap(),
-            "テスト（自分）: やっほー 🐦"
+            "テスト（自分）: やっほー🐦"
         );
         // 退出・切断の reset でログは消え、世代は進む（UIが消去に追従できる）。
         let revision = shared.chat_revision;
@@ -1142,6 +1180,20 @@ mod tests {
     }
 
     #[test]
+    fn error_note_expires_and_chat_control_chars_removed() {
+        let mut shared = Shared::new();
+        shared.set_note("エラー: 何か".to_string());
+        shared.note_since = Some(Instant::now() - ERROR_NOTE_TTL - Duration::from_secs(1));
+        assert_eq!(shared.visible_note(), "");
+        // 状態表示は期限切れにしない
+        shared.set_note("切断されました".to_string());
+        shared.note_since = Some(Instant::now() - ERROR_NOTE_TTL - Duration::from_secs(1));
+        assert_eq!(shared.visible_note(), "切断されました");
+        shared.push_chat("あ\u{1b}お", "や\u{7}あ\n🐦");
+        assert_eq!(shared.chat_log.back().unwrap(), "あお: やあ🐦");
+    }
+
+    #[test]
     fn packed_video_frame_carries_dimensions_atomically() {
         let packed = pack_video_frame(2, 1, &[10, 20, 30, 40, 50, 60, 70, 80]);
         assert_eq!(&packed[0..4], &2u32.to_be_bytes());
@@ -1157,7 +1209,7 @@ mod tests {
             let mut shared = lock_shared();
             shared.generation = 42;
             shared.joined = true;
-            shared.note.clear();
+            shared.set_note(String::new());
         }
         let runtime = Runtime::new().unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(4);

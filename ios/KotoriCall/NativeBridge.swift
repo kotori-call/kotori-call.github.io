@@ -103,10 +103,16 @@ enum NativeBridge {
         var width: UInt32 = 0
         var height: UInt32 = 0
         var length = 0
-        guard let pointer = kotori_poll_video_frame(&width, &height, &length), length > 0 else {
+        guard let pointer = kotori_poll_video_frame(&width, &height, &length) else {
             return nil
         }
         defer { kotori_free_buffer(pointer, length) }
+        // 寸法と長さが食い違うフレームは捨てる（古い画面を残さない）。
+        // length==0 でも defer で解放する。
+        guard width > 0, height > 0,
+              length == Int(width) * Int(height) * 4 else {
+            return nil
+        }
         let rgba = Array(UnsafeBufferPointer(start: pointer, count: length))
         return (Int(width), Int(height), rgba)
     }

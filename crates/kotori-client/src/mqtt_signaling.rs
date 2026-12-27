@@ -872,8 +872,9 @@ async fn run_mqtt(
                                     known.as_ref().map(|(_, j, _)| *j).unwrap_or(claimed_at);
                                 // チャットは seq の増加時だけ発行する。初回
                                 // presence の古い chat は基準記録のみ。
-                                // 入室確定前（claim 再確認中）に増えた分も
-                                // 新しい発言なので落とさず発行する。
+                                // 入室確定前（claim 再確認中）に増えた分は
+                                // seq だけ進めて表示しない（入室失敗時に
+                                // ログだけ残らないように）。
                                 let (last_chat_seq, chat_text) = chat_emission(
                                     known.is_none(),
                                     known.as_ref().map(|(_, _, seq)| *seq).unwrap_or(0),
@@ -885,15 +886,6 @@ async fn run_mqtt(
                                     joined_at_ms,
                                     last_chat_seq,
                                 });
-                                if let Some(text) = chat_text {
-                                    if !emit(&in_tx, ServerMessage::Chat {
-                                        peer_id: peer.peer_id.clone(),
-                                        display_name: peer.display_name.clone(),
-                                        text,
-                                    }) {
-                                        break 'run;
-                                    }
-                                }
                                 if joined {
                                     match known {
                                         None => {
@@ -924,6 +916,20 @@ async fn run_mqtt(
                                             break 'run;
                                         }
                                         _ => {}
+                                    }
+                                }
+                                // チャットは PeerJoined の後・入室確定後にだけ
+                                // 発行する（session 側の既知ピア判定を通すため。
+                                // 入室確定前の分は seq 基準記録のみで出さない）。
+                                if joined {
+                                    if let Some(text) = chat_text {
+                                        if !emit(&in_tx, ServerMessage::Chat {
+                                            peer_id: peer.peer_id.clone(),
+                                            display_name: peer.display_name.clone(),
+                                            text,
+                                        }) {
+                                            break 'run;
+                                        }
                                     }
                                 }
                             } else if parse_signal_topic(&base, &topic).is_some() {

@@ -315,7 +315,12 @@ impl CallSession {
                 // 輸送側でも検証済みのはずだが、本文・名前はここでも
                 // 検証してから UI へ渡す（制御文字でのログ行偽装防止）。
                 // 自分宛てのエコーは出さない（自分の送信は UI が表示する）。
-                if Some(&peer_id) == self.self_id.as_ref() {
+                // 入室確定前・参加者一覧にいない相手（満員で弾かれた側や
+                // 部屋コードを知る第三者）のチャットも出さない。
+                if Some(&peer_id) == self.self_id.as_ref()
+                    || !self.is_joined()
+                    || !self.peers.contains_key(&peer_id)
+                {
                     return Vec::new();
                 }
                 match (
@@ -596,6 +601,14 @@ mod tests {
             .handle(ServerMessage::Chat {
                 peer_id: "peer-2".into(),
                 display_name: "自分".into(),
+                text: "やあ".into(),
+            })
+            .is_empty());
+        // 参加者一覧にいない相手のチャットは出さない
+        assert!(session
+            .handle(ServerMessage::Chat {
+                peer_id: "stranger".into(),
+                display_name: "第三者".into(),
                 text: "やあ".into(),
             })
             .is_empty());

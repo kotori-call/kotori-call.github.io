@@ -956,9 +956,10 @@ pub unsafe extern "C" fn kotori_poll_video_frame(
 /// `ptr` / `len` は kotori_poll_video_frame が返した組み合わせであること。
 #[no_mangle]
 pub unsafe extern "C" fn kotori_free_buffer(ptr: *mut u8, len: usize) {
-    if ptr.is_null() || len == 0 {
+    if ptr.is_null() {
         return;
     }
+    // len==0 でも Box<[u8]> として解放する（空フレームのリーク防止）。
     // poll 側は Box<[u8]> を forget している。
     drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
 }

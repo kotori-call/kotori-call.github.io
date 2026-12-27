@@ -258,8 +258,13 @@ function mqttPacket(header,body){return new Uint8Array([header,...remainingLengt
 // 送信・受信の両方で使う（相手が細工した presence でも安全に表示できる）。
 function sanitizeChatText(text){
   if(typeof text!=="string")return "";
-  var cleaned=text.replace(/[\u0000-\u001f\u007f-\u009f]/g,"").trim();
-  return [...cleaned].slice(0,200).join("");
+  var cleaned=text.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g,"").trim();
+  // ネイティブ版と揃え、200文字超は切り詰めず不正として捨てる
+  if([...cleaned].length>200)return "";
+  return cleaned;
+}
+function sanitizeDisplayName(name){
+  return String(name||"").replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g,"").trim();
 }
 // presence 内の chat:{seq,text} を検証する。不正なら null。
 // トップレベルと peer 内のどちらにあっても読めるようにする
@@ -331,6 +336,8 @@ class MqttSignaling{
   sendChat(text){
     var cleaned=sanitizeChatText(text);
     if(!cleaned)return false;
+    // 切断直前（CLOSING等）に「送れた」表示だけ残さない
+    if(this.claimed&&this.ws.readyState!==WebSocket.OPEN)return false;
     this.chatSeq++;
     this.chatText=cleaned;
     if(this.claimed)this.publishPresence();
@@ -401,6 +408,7 @@ class MqttSignaling{
       if(this.peers.delete(peerId)&&this.joined)this.h.onPeerLeft(peerId);
       this.chatSeen.delete(peerId);
       this.pending=this.pending.filter(p=>p.from!==peerId);
+      this.pendingChats=this.pendingChats.filter(c=>c.peerId!==peerId);
       return;
     }
     let p; try{p=JSON.parse(dec.decode(payload));}catch(e){return;}
@@ -409,7 +417,7 @@ class MqttSignaling{
     const now=Math.floor(Date.now()/1000);
     if(retain&&now-p.ts>90)return;
     if(p.ts>now+300)return;
-    const name=String(p.peer.display_name||"").replace(/[\u0000-\u001f\u007f]/g,"").trim();
+    const name=sanitizeDisplayName(p.peer.display_name);
     if(!name||[...name].length>32)return;
     let joinedAt=p.joined_at_ms||0;
     if(joinedAt>Date.now()+300000)joinedAt=Date.now();
@@ -423,9 +431,12 @@ class MqttSignaling{
     var chat=parseChatField(p);
     if(!this.chatSeen.has(peerId)){
       this.chatSeen.set(peerId,chat?chat.seq:0);
-    }else if(chat&&chat.text&&chat.seq>this.chatSeen.get(peerId)){
+    }else if(chat&&chat.seq>this.chatSeen.get(peerId)){
+      // 本文が不正でも seq は進める（後から小さい seq の文を出さない）
       this.chatSeen.set(peerId,chat.seq);
-      if(this.joined){
+      if(!chat.text){
+        // 不正な本文は表示しない
+      }else if(this.joined){
         if(this.h.onChat)this.h.onChat(peerId,name,chat.text);
       }else if(this.pendingChats.length<50){
         this.pendingChats.push({peerId:peerId,name:name,text:chat.text});
@@ -504,6 +515,7 @@ class MqttSignaling{
         this.peers.delete(id);
         this.chatSeen.delete(id);
         this.pending=this.pending.filter(p=>p.from!==id);
+        this.pendingChats=this.pendingChats.filter(c=>c.peerId!==id);
         if(this.joined)this.h.onPeerLeft(id);
       }
     }
@@ -769,12 +781,18 @@ function clearChatLog(){
 // チャット送信（本文・リアクション共通）。送れたら true。
 function sendChatText(text){
   var cleaned=sanitizeChatText(text);
-  if(!cleaned)return false;
+  if(!cleaned){
+    if(text&&text.trim())notice("チャットは200文字までだよ。短くして送ってね");
+    return false;
+  }
   if(!state.sig||!state.joined){
+    notice("入室が完了したら送ってね");
+    return false;
+  }
+  if(!state.sig.sendChat(cleaned)){
     notice("いまは接続が切れてるよ。再接続したら送ってね");
     return false;
   }
-  if(!state.sig.sendChat(cleaned))return false;
   // 再接続で sig が作り直されても seq が戻らないよう控える
   state.chatSeq=state.sig.chatSeq;
   state.chatText=state.sig.chatText;
@@ -1333,6 +1351,7 @@ async function connect(){
       state.sig.setMuted(effectiveMuted()); state.sig.setSharing(state.sharing);
       renderPeers();
       for(const info of existing){
+        if(gen!==state.connectGen)break; // 退出後に幽霊参加者を作らない
         try{await createPeer(info);}catch(e){notice("相手との接続準備に失敗したよ: "+(e&&e.message?e.message:e));}
       }
     },
@@ -1407,7 +1426,7 @@ async function enter(server,code){
   // 入室・部屋作成の二重実行を防ぐ（連打・作成と入室の競合）。
   if(state.entering||state.joined||state.sig)return;
   state.lastErrorMsg=null;
-  const name=$("name").value.trim()||"テスト";
+  const name=sanitizeDisplayName($("name").value)||"テスト";
   if([...name].length>32){notice("表示名を1〜32文字で入れてね");$("name").focus();return;}
   if(!validServerUrl(server)){notice("接続先URLが正しくないみたい。招待文を丸ごと貼り直してね");return;}
   if(/^wss?:\/\//i.test(server)){
@@ -1427,6 +1446,7 @@ async function enter(server,code){
     state.everJoined=false; state.fatalJoinError=null;
     state.roomFullSince=0; state.roomFullRetry=false;
     state.connectGen++;
+    clearPeers(); // 前の部屋の残りを持ち越さない
     // ミュート状態は再入室でも保持する（ボタン表示も合わせる）。
     updateMuteButton();
     await ensureMic();
@@ -1551,6 +1571,7 @@ $("mute").onclick=async()=>{
 $("share").onclick=async()=>{
   if(state.shareStarting)return; // 共有開始の二重実行を防ぐ
   if(state.sharing){stopShare();return;}
+  if(!state.joined){notice("入室が完了したら画面共有できるよ");return;}
   if(!(navigator.mediaDevices&&navigator.mediaDevices.getDisplayMedia)){
     notice("このブラウザでは画面共有の送信ができないよ。受信と音声通話はそのまま使えるよ。");return;}
   notice(""); // 前回の失敗表示を残さない
@@ -1586,6 +1607,8 @@ $("share").onclick=async()=>{
     // 共有ピッカー表示中に退出・再入室・再接続していたら共有は始めない
     stream.getTracks().forEach(function(t){t.stop();});
     finishStarting();
+    if(gen===state.connectGen&&!state.leaving)
+      notice("接続が切り替わったので画面共有は始めなかったよ。入室できたらもう一度押してね");
     return;
   }
   var track=stream.getVideoTracks()[0];

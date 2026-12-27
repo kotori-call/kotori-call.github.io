@@ -652,6 +652,8 @@ struct KotoriApp {
     /// マイク確認結果（起動時/入室時に実際に開いて確かめる）。
     mic_status: Option<String>,
     mic_ok: bool,
+    /// スピーカーが使えるか（mic_status の色判定用）。
+    speaker_ok: bool,
     /// 起動直後に一度だけマイク確認を走らせるためのフラグ。
     mic_checked_at_start: bool,
     /// ローカルで測ったマイク音量（入室前でもメーターが動く）。
@@ -661,6 +663,9 @@ struct KotoriApp {
     fps_cap: u32,
     controller: AdaptiveController,
     status: String,
+    /// 単発メッセージ（コピー完了・エラー等）の期限。過ぎたら
+    /// 接続状態表示へ戻す（古いエラーが残り続けないように）。
+    status_expires_at: Option<std::time::Instant>,
     peers: BTreeMap<String, PeerInfo>,
     self_speaking: bool,
     self_level: f32,
@@ -699,6 +704,8 @@ struct KotoriApp {
     audio_checked_at: Option<std::time::Instant>,
     /// 相手の画面フレームを最後に受け取った時刻（受信中は再描画を速くする）。
     last_remote_frame_at: Option<std::time::Instant>,
+    /// 相手ごとの最終フレーム時刻（凍結画面を NO INPUT SIGNAL に落とす用）。
+    remote_frame_at: BTreeMap<String, std::time::Instant>,
     ever_shared: std::collections::BTreeSet<String>,
     /// 日本語フォントが全滅した時の警告（画面上部に出す）。
     font_warning: Option<String>,
@@ -758,12 +765,14 @@ impl Default for KotoriApp {
             sharing: false,
             mic_status: None,
             mic_ok: false,
+            speaker_ok: true,
             mic_checked_at_start: false,
             mic_level_rx: None,
             share_started_at: None,
             fps_cap: 60,
             controller: AdaptiveController::new(DeviceTier::Modest),
             status: "未接続".into(),
+            status_expires_at: None,
             peers: BTreeMap::new(),
             self_speaking: false,
             self_level: 0.0,
@@ -788,6 +797,7 @@ impl Default for KotoriApp {
             audio_status_cache: None,
             audio_checked_at: None,
             last_remote_frame_at: None,
+            remote_frame_at: BTreeMap::new(),
             ever_shared: std::collections::BTreeSet::new(),
             font_warning: None,
             name_error: None,
@@ -1213,8 +1223,13 @@ fn spawn_call_thread(
                                 // 既に切断済み（満員などの理由表示中）に遅れて
                                 // 来た Leave で、理由を「切断しました」に
                                 // 上書きしない。
-                                if had_handle.is_some() || cancelled {
-                                    let _ = event_tx.send(UiEvent::Disconnected(None));
+                                if had_handle.is_some() {
+                                    let _ = event_tx
+                                        .send(UiEvent::Disconnected(Some("退出しました".into())));
+                                } else if cancelled {
+                                    let _ = event_tx.send(UiEvent::Disconnected(Some(
+                                        "接続をキャンセルしました".into(),
+                                    )));
                                 }
                             }
                             Some(UiCommand::SetMuted(m)) => {
@@ -1293,8 +1308,17 @@ fn spawn_call_thread(
                             Some(UiCommand::SendChat(text)) => {
                                 match validate_chat_text(&text) {
                                     Some(text) if handle.is_some() => {
-                                        pending_chats.push_back(text);
-                                        flush_pending_chats!();
+                                        // 無上限に溜めない（連打分が後から
+                                        // 一斉に届くのを防ぐ）。
+                                        if pending_chats.len() >= 32 {
+                                            let _ = event_tx.send(UiEvent::Status(
+                                                "チャットが詰まってるよ。少し待って送ってね"
+                                                    .into(),
+                                            ));
+                                        } else {
+                                            pending_chats.push_back(text);
+                                            flush_pending_chats!();
+                                        }
                                     }
                                     _ => {
                                         let _ = event_tx.send(UiEvent::Status(
@@ -1452,6 +1476,7 @@ fn spawn_call_thread(
                                 flush_pending_chats!();
                             }
                             None => {
+                                pending_chats.clear();
                                 // イベントが尽きたら UI を入室中のまま固まらせない
                                 if handle.take().is_some() {
                                     audio_epoch = None;
@@ -1507,11 +1532,16 @@ impl KotoriApp {
     /// 実際に送れた時（UiEvent::ChatSent）に回す。
     fn send_chat(&mut self, text: &str) -> bool {
         if !self.joined {
-            self.status = "チャットは部屋に入ってから送れるよ".into();
+            self.set_transient_status("チャットは部屋に入ってから送れるよ".into());
             return false;
         }
+        if self.peers.is_empty() {
+            // 相手待ちの間に送った分は後入り者には届かない（presence の
+            // 初回は基準記録のみ）。送れたつもりにならないよう知らせる。
+            self.set_transient_status("相手がまだいないので、このチャットは届かないよ".into());
+        }
         let Some(text) = validate_chat_text(text) else {
-            self.status = format!("チャットは1〜{MAX_CHAT_TEXT_CHARS}文字で入れてね");
+            self.set_transient_status(format!("チャットは1〜{MAX_CHAT_TEXT_CHARS}文字で入れてね"));
             return false;
         };
         self.cmd_tx.send(UiCommand::SendChat(text)).is_ok()
@@ -1529,6 +1559,26 @@ impl KotoriApp {
     fn prune_notices(&mut self) {
         self.notices
             .retain(|(_, at)| at.elapsed() < NOTICE_DURATION);
+        // 単発ステータスの期限切れ: 接続状態表示へ戻す
+        if let Some(at) = self.status_expires_at {
+            if std::time::Instant::now() >= at {
+                self.status_expires_at = None;
+                self.status = self.connection_label();
+            }
+        }
+    }
+
+    /// 単発メッセージを status へ出し、数秒で接続状態表示へ戻す。
+    fn set_transient_status(&mut self, text: String) {
+        self.status = text;
+        self.status_expires_at =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
+    }
+
+    /// 状態表示（接続中・切断理由など、残すべきもの）を status へ出す。
+    fn set_persistent_status(&mut self, text: String) {
+        self.status = text;
+        self.status_expires_at = None;
     }
 
     /// 接続状態の表示文（既存イベントで分かる範囲）。
@@ -1604,11 +1654,11 @@ impl KotoriApp {
         if m_pressed {
             let muted = !self.muted;
             self.set_base_muted(muted);
-            self.status = if muted {
+            self.set_transient_status(if muted {
                 "ミュートしました（Mキー／Vを押してる間だけ話せるよ）".into()
             } else {
                 "ミュートを解除しました（Mキー）".into()
-            };
+            });
         }
         self.set_ptt_held(v_down);
     }
@@ -1747,13 +1797,14 @@ impl KotoriApp {
                     // NO INPUT SIGNAL の状態は入室ごとにリセットする。
                     self.ever_shared.clear();
                     self.last_remote_frame_at = None;
-                    self.status = format!("部屋 {} に入室しました", self.room_code);
+                    self.remote_frame_at.clear();
+                    self.set_transient_status(format!("部屋 {} に入室しました", self.room_code));
                     let notice = self.status.clone();
                     self.push_notice(format!("🐦 {notice}"));
                     self.start_audio();
                 }
                 UiEvent::PeerJoined(peer) => {
-                    self.status = format!("{} が入室しました", peer.display_name);
+                    self.set_transient_status(format!("{} が入室しました", peer.display_name));
                     let notice = self.status.clone();
                     self.push_notice(format!("🐦 {notice}"));
                     self.peers.insert(peer.peer_id.clone(), peer);
@@ -1767,9 +1818,10 @@ impl KotoriApp {
                     self.remote_textures.remove(&id);
                     self.remote_views.remove(&id);
                     self.remote_frames.remove(&id);
+                    self.remote_frame_at.remove(&id);
                     self.ever_shared.remove(&id);
                     if let Some(peer) = self.peers.remove(&id) {
-                        self.status = format!("{} が退出しました", peer.display_name);
+                        self.set_transient_status(format!("{} が退出しました", peer.display_name));
                         let notice = self.status.clone();
                         self.push_notice(format!("👋 {notice}"));
                     }
@@ -1786,6 +1838,7 @@ impl KotoriApp {
                         self.remote_textures.remove(&peer.peer_id);
                         self.remote_views.remove(&peer.peer_id);
                         self.remote_frames.remove(&peer.peer_id);
+                        self.remote_frame_at.remove(&peer.peer_id);
                     }
                     self.peers.insert(peer.peer_id.clone(), peer);
                 }
@@ -1806,10 +1859,10 @@ impl KotoriApp {
                     self.reconnecting = false;
                     if self.connected_peers.insert(id.clone()) {
                         let name = self.peers.get(&id).map(|peer| peer.display_name.clone());
-                        self.status = match name {
+                        self.set_transient_status(match name {
                             Some(name) => format!("{name} と通話接続できました"),
                             None => "通話接続できました".into(),
-                        };
+                        });
                         let notice = self.status.clone();
                         self.push_notice(format!("🟢 {notice}"));
                     }
@@ -1820,16 +1873,18 @@ impl KotoriApp {
                 } => {
                     self.reconnecting = true;
                     self.connected_peers.clear();
-                    self.status = format!(
+                    self.set_persistent_status(format!(
                         "切断されました。自動で再接続します…（{attempt}回目、{delay_secs}秒後）"
-                    );
+                    ));
                 }
                 UiEvent::RemoteVideo(peer_id, w, h, rgba) => {
                     self.ever_shared.insert(peer_id.clone());
+                    self.remote_frame_at
+                        .insert(peer_id.clone(), std::time::Instant::now());
                     self.remote_frames.insert(peer_id, (w, h, rgba));
                     self.last_remote_frame_at = Some(std::time::Instant::now());
                 }
-                UiEvent::Status(s) => self.status = s,
+                UiEvent::Status(s) => self.set_transient_status(s),
                 UiEvent::Chat { display_name, text } => {
                     // 全画面表示中はチャット欄が見えないので通知でも出す。
                     if self.fullscreen_peer.is_some() {
@@ -1889,7 +1944,11 @@ impl KotoriApp {
                     self.remote_views.clear();
                     self.ever_shared.clear();
                     self.last_remote_frame_at = None;
-                    self.status = reason.unwrap_or_else(|| "切断しました".into());
+                    self.remote_frame_at.clear();
+                    // 前の部屋のログ・下書きを次の部屋へ持ち越さない
+                    self.chat_log.clear();
+                    self.chat_input.clear();
+                    self.set_persistent_status(reason.unwrap_or_else(|| "切断しました".into()));
                     let notice = self.status.clone();
                     self.push_notice(format!("👋 {notice}"));
                 }
@@ -2038,6 +2097,7 @@ impl KotoriApp {
                 status.input_name.as_deref().unwrap_or("マイク")
             ));
         }
+        self.speaker_ok = status.output_error.is_none();
         if let Some(error) = &status.output_error {
             let note = format!("⚠ スピーカーが使えません: {error}");
             self.mic_status = Some(match self.mic_status.take() {
@@ -2164,7 +2224,7 @@ impl KotoriApp {
             // 先にゲートを閉じて、転送途中のフレームも届かないようにする。
             self.screen_gate.close();
             let _ = self.cmd_tx.send(UiCommand::SetSharing(false, profile, 0));
-            self.status = "画面共有を止めました".into();
+            self.set_transient_status("画面共有を止めました".into());
             return;
         }
         // 先に実際にキャプチャを開始し、成功してから「共有中」にする。
@@ -2174,13 +2234,13 @@ impl KotoriApp {
                 let _ = self
                     .cmd_tx
                     .send(UiCommand::SetSharing(true, profile, epoch));
-                self.status = "画面共有を開始しました".into();
+                self.set_transient_status("画面共有を開始しました".into());
             }
             Err(e) => {
                 self.sharing = false;
-                self.status = format!(
+                self.set_transient_status(format!(
                     "⚠ 画面共有を開始できませんでした: {e}（他のアプリが画面を使っていないか確認してね）"
-                );
+                ));
             }
         }
     }
@@ -2203,13 +2263,13 @@ impl KotoriApp {
                 let _ = self
                     .cmd_tx
                     .send(UiCommand::SetSharing(true, profile, epoch));
-                self.status = format!("モニタ{}の共有に切り替えました", index + 1);
+                self.set_transient_status(format!("モニタ{}の共有に切り替えました", index + 1));
             }
             Err(e) => {
                 self.sharing = false;
                 self.share_started_at = None;
                 let _ = self.cmd_tx.send(UiCommand::SetSharing(false, profile, 0));
-                self.status = format!("⚠ モニタを切り替えられませんでした: {e}");
+                self.set_transient_status(format!("⚠ モニタを切り替えられませんでした: {e}"));
             }
         }
     }
@@ -2237,7 +2297,7 @@ impl eframe::App for KotoriApp {
                 self.screen_gate.close();
                 let profile = self.controller.profile();
                 let _ = self.cmd_tx.send(UiCommand::SetSharing(false, profile, 0));
-                self.status = format!("⚠ {error}。画面共有を止めました");
+                self.set_transient_status(format!("⚠ {error}。画面共有を止めました"));
                 self.push_notice(self.status.clone());
             }
         }
@@ -2354,12 +2414,10 @@ impl eframe::App for KotoriApp {
                                 self.server_url = invite.server_url;
                                 self.room_code = invite.room_code.as_str().to_string();
                                 self.invite_paste.clear();
-                                self.status =
-                                    "招待を読み取りました。「部屋に入る」を押してね".into();
+                                self.set_transient_status("招待を読み取りました。「部屋に入る」を押してね".into());
                             }
                             None => {
-                                self.status =
-                                    "招待文からサーバーとコードを読み取れませんでした".into();
+                                self.set_transient_status("招待文からサーバーとコードを読み取れませんでした".into());
                             }
                         }
                     }
@@ -2416,7 +2474,7 @@ impl eframe::App for KotoriApp {
                         self.screen_gate.close();
                         self.chat_log.clear();
                         self.connecting = true;
-                        self.status = "ログイン不要モードで部屋を作っています…".into();
+                        self.set_persistent_status("ログイン不要モードで部屋を作っています…".into());
                         let _ = self.cmd_tx.send(UiCommand::Join {
                             server_url: self.server_url.clone(),
                             room_code: self.room_code.clone(),
@@ -2434,7 +2492,7 @@ impl eframe::App for KotoriApp {
                     .clicked()
                 {
                     if let Some(display_name) = self.validated_display_name() {
-                        self.status = "接続中…".into();
+                        self.set_persistent_status("接続中…".into());
                         self.mic_gate.close();
                         self.screen_gate.close();
                         self.chat_log.clear();
@@ -2465,7 +2523,7 @@ impl eframe::App for KotoriApp {
                     self.mic_gate.close();
                     self.screen_gate.close();
                     if self.connecting && !self.joined {
-                        self.status = "接続をキャンセルしています…".into();
+                        self.set_persistent_status("接続をキャンセルしています…".into());
                     }
                     let _ = self.cmd_tx.send(UiCommand::Leave);
                 }
@@ -2479,7 +2537,7 @@ impl eframe::App for KotoriApp {
                     ui.label(egui::RichText::new(&self.room_code).size(code_size).strong());
                     if ui.button("コードをコピー").clicked() {
                         ctx.copy_text(self.room_code.clone());
-                        self.status = "ルームコードをコピーしました".into();
+                        self.set_transient_status("ルームコードをコピーしました".into());
                     }
                 });
                 if self.hosting {
@@ -2499,7 +2557,7 @@ impl eframe::App for KotoriApp {
                                 "Kotori Callで話そう🐦 サーバー: {url} ルームコード: {}",
                                 self.room_code
                             ));
-                            self.status = "招待文をコピーしました".into();
+                            self.set_transient_status("招待文をコピーしました".into());
                         }
                     }
                     match (self.invite_kind, self.tailscale_ip) {
@@ -2597,10 +2655,16 @@ impl eframe::App for KotoriApp {
             });
 
             if let Some(mic_status) = &self.mic_status {
-                let color = if self.mic_ok { LEAF } else { NEST };
+                let color = if self.mic_ok && self.speaker_ok {
+                    LEAF
+                } else {
+                    NEST
+                };
                 ui.label(egui::RichText::new(mic_status).color(color).small());
             }
-            if !self.mic_ok && ui.button("マイクを再確認").clicked() {
+            if (!self.mic_ok || !self.speaker_ok)
+                && ui.button("マイク・スピーカーを再確認").clicked()
+            {
                 self.recheck_mic();
             }
             if self.sharing {
@@ -2688,7 +2752,15 @@ impl eframe::App for KotoriApp {
             });
             // 入室・退出などの一時通知（数秒で消える）
             for (notice, _) in &self.notices {
-                ui.label(egui::RichText::new(notice).color(LEAF).strong());
+                let color = if notice.contains('⚠')
+                    || notice.contains("切断")
+                    || notice.contains("退出")
+                {
+                    NEST
+                } else {
+                    LEAF
+                };
+                ui.label(egui::RichText::new(notice).color(color).strong());
             }
             if self.joined {
                 let mut label = if self.self_name.is_empty() {
@@ -2814,7 +2886,14 @@ impl eframe::App for KotoriApp {
                 // （フレームが来ないだけで NO INPUT SIGNAL にしない）。
                 // NO INPUT SIGNAL は「共有中だがまだ映像なし」か
                 // 「共有が止まった後」だけ。
-                if peer.sharing {
+                // 共有中でもフレームが4秒以上途絶えたら凍結画面を残さず
+                // NO INPUT SIGNAL に落とす（静止画面は keepalive で届く）。
+                let frame_fresh = self
+                    .remote_frame_at
+                    .get(&peer.peer_id)
+                    .map(|at| at.elapsed() < std::time::Duration::from_secs(4))
+                    .unwrap_or(false);
+                if peer.sharing && frame_fresh {
                     // テクスチャの借用を先に切ってから、相手ごとの表示状態を触る
                     let texture = self
                         .remote_textures
@@ -2879,7 +2958,7 @@ impl eframe::App for KotoriApp {
                             self.screen_gate.close();
                             self.chat_log.clear();
                             self.connecting = true;
-                            self.status = "LANで部屋を作っています…".into();
+                            self.set_persistent_status("LANで部屋を作っています…".into());
                             let _ = self.cmd_tx.send(UiCommand::CreateRoom {
                                 room_code: self.room_code.clone(),
                                 display_name,

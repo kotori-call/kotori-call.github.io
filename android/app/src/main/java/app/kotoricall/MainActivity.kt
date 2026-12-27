@@ -515,7 +515,7 @@ class MainActivity : Activity() {
         root.addView(chatScrollView)
         chatInput = EditText(this).apply {
             id = ID_CHAT_INPUT
-            hint = "チャットを送る"
+            hint = "チャットを送る（200文字まで）"
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEND
             setOnEditorActionListener { _, actionId, _ ->
@@ -1117,6 +1117,7 @@ class MainActivity : Activity() {
             resetRemoteZoom()
             knownPeers = null
             setNotice("")
+            if (::chatInput.isInitialized) chatInput.setText("")
             // 通話が終わったら Bluetooth・共有・前面サービス等の警告は
             // すべて古い表示になるので消す（切断理由は status 側に出る）。
             clearLocalMessage()
@@ -1238,6 +1239,10 @@ class MainActivity : Activity() {
     private fun sendChatText(text: String): Boolean {
         if (!nativeOk || !joined || leaving) {
             toast("入室してから送ってね")
+            return false
+        }
+        if (text.codePointCount(0, text.length) > 200) {
+            toast("チャットは200文字までだよ。短くして送ってね")
             return false
         }
         val sent = try {
@@ -1641,6 +1646,7 @@ class MainActivity : Activity() {
                     // 入室時点の参加者を基準にし、以降の増減だけ通知する。
                     knownPeers = null
                     setNotice("")
+                    if (::chatInput.isInitialized) chatInput.setText("")
                     startAudioThreads()
                     if (createdRoom) {
                         // 入室できてから初めて招待文をコピー済みにする。
@@ -1684,6 +1690,7 @@ class MainActivity : Activity() {
         if (!joined || leaving) return
         joined = false
         leaving = true
+        if (::chatInput.isInitialized) chatInput.setText("")
         clearLocalMessage()
         // ミュート状態は次回入室でも保持する。
         stopAudioThreads()
@@ -2145,6 +2152,19 @@ class MainActivity : Activity() {
         }
     }
 
+    /** 再生が使えないことを案内する（無言で無音にしない）。 */
+    private fun reportPlaybackFailure(generation: Int) {
+        if (!isCurrentGeneration(generation)) return
+        runOnUiThread {
+            showLocalMessage(
+                MSG_PLAYBACK,
+                "⚠ 相手の声を再生できません（スピーカー／音声出力の問題）。" +
+                    "音量と出力先を確認して、一度退出して入り直してね"
+            )
+            toast("相手の声を再生できません")
+        }
+    }
+
     /** Rust から再生用PCMを取り出して 48kHz モノラルで鳴らす。 */
     private fun playbackLoop(generation: Int) {
         val minBuffer = AudioTrack.getMinBufferSize(
@@ -2152,7 +2172,10 @@ class MainActivity : Activity() {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         )
-        if (minBuffer <= 0) return
+        if (minBuffer <= 0) {
+            reportPlaybackFailure(generation)
+            return
+        }
         val track = try {
             AudioTrack.Builder()
                 .setAudioAttributes(
@@ -2172,10 +2195,12 @@ class MainActivity : Activity() {
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
         } catch (e: Exception) {
+            reportPlaybackFailure(generation)
             return
         }
         if (track.state != AudioTrack.STATE_INITIALIZED) {
             track.release()
+            reportPlaybackFailure(generation)
             return
         }
         try {
@@ -2192,11 +2217,17 @@ class MainActivity : Activity() {
                 if (pcm.isEmpty()) {
                     Thread.sleep(10)
                 } else {
-                    track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                    val written =
+                        track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                    if (written < 0) {
+                        reportPlaybackFailure(generation)
+                        break
+                    }
                 }
             }
         } catch (e: Exception) {
-            // 退出時の停止などで起きうる
+            // 退出時の停止などで起きうる。現行世代のまま死んだら案内する
+            reportPlaybackFailure(generation)
         } finally {
             try {
                 track.stop()
@@ -2305,6 +2336,7 @@ class MainActivity : Activity() {
         private const val MSG_BLUETOOTH = "bluetooth"
         private const val MSG_AUDIO_ROUTE = "audio-route"
         private const val MSG_MIC = "mic"
+        private const val MSG_PLAYBACK = "playback"
         private const val MSG_JOIN = "join"
         private const val MSG_NAME = "name"
         private const val MSG_GENERIC = "generic"

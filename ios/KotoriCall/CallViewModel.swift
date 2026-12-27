@@ -112,12 +112,14 @@ final class CallViewModel: ObservableObject {
     }
 
     private func sendChatText(_ raw: String) -> Bool {
-        // 制御文字除去・200文字まで（Rust 側でも同じ整形をする）。
-        let cleaned = String(
-            raw.components(separatedBy: .controlCharacters).joined()
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .prefix(200))
+        // 制御文字除去。200文字超は無言で切り捨てず、理由を出して入力を残す。
+        let cleaned = raw.components(separatedBy: .controlCharacters).joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return false }
+        guard cleaned.count <= 200 else {
+            message = "チャットは200文字までだよ。短くして送ってね"
+            return false
+        }
         guard isInRoom, NativeBridge.sendChat(cleaned) else {
             message = "チャットを送れなかったよ。接続を確認してもう一度試してね"
             return false
