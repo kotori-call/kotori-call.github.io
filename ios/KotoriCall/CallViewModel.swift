@@ -148,7 +148,7 @@ final class CallViewModel: ObservableObject {
                 return
             }
             Task {
-                // join は最大15秒ブロックするのでバックグラウンドで呼ぶ。
+                // join は最大20秒超ブロックするのでバックグラウンドで呼ぶ。
                 let ok = await Task.detached(priority: .userInitiated) {
                     NativeBridge.joinRoom(serverURL: server, roomCode: code, displayName: name)
                 }.value

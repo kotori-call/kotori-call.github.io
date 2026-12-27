@@ -9,14 +9,14 @@ enum NativeBridge {
         takeString(kotori_version())
     }
 
-    /// 「部屋を作る」用のランダムなルームコード（紛らわしい文字なし・6文字）。
+    /// 「部屋を作る」用の秘密ルームコード（20文字）。
     static func generateRoomCode() -> String {
         takeString(kotori_generate_room_code())
     }
 
-    /// 部屋へ入る。接続完了までブロックする（最大15秒）ので、
+    /// 部屋へ入る。接続完了までブロックする（最大20秒超）ので、
     /// 必ずバックグラウンドキューから呼ぶこと。
-    /// serverURL は "ws://host:8080/ws" 形式。
+    /// serverURL は "mqtts://…"（既定）や "ws://host:8080/ws" 形式。
     static func joinRoom(serverURL: String, roomCode: String, displayName: String) -> Bool {
         serverURL.withCString { server in
             roomCode.withCString { room in

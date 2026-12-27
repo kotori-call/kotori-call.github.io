@@ -64,6 +64,7 @@
     <label for="invite">招待文をもらった人はここに貼ってね</label>
     <textarea id="invite" rows="3" placeholder="Kotori Callで話そう🐦 サーバー: mqtts://… ルームコード: …"></textarea>
     <div class="row"><button type="button" id="join">部屋に入る</button></div>
+    <div class="row hidden" id="cancelRow"><button type="button" id="cancelEnter">キャンセル</button></div>
     <p class="small">招待文が鍵だよ。友達以外に渡さないでね。</p>
   </section>
 
@@ -102,10 +103,16 @@ const PUBLIC_URL = "mqtts://broker.emqx.io:8084/mqtt";
 const MAX_PEERS = 8;
 const $ = id => document.getElementById(id);
 // エラーは赤、成功・キャンセルなどの穏やかな知らせは緑で出す
+let noticeTimer=null;
 const notice = (msg, gentle) => {
   const el=$("notice");
   el.textContent = msg || "";
   el.style.color = gentle ? "var(--green-d)" : "";
+  if(noticeTimer){clearTimeout(noticeTimer);noticeTimer=null;}
+  // 穏やかな成功系は4秒で消す（エラーは対処できるよう残す）。
+  if(msg&&gentle)noticeTimer=setTimeout(function(){
+    if(el.textContent===msg)el.textContent="";
+  },4000);
 };
 
 // ---------- 古いブラウザ互換（MediaPad M5 / Android 9 の古いChrome対策） ----------
@@ -488,9 +495,10 @@ async function ensureMicInternal(){
   try{
     if(!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia))
       throw new Error("このブラウザはマイク取得に対応してないよ");
+    var micGen=state.enterGen||0;
     var stream=await navigator.mediaDevices.getUserMedia({
       audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
-    if(state.leaving){
+    if(state.leaving||micGen!==(state.enterGen||0)){
       // マイク確認中に退出していたら、遅れて届いたマイクは止める
       stream.getTracks().forEach(function(t){t.stop();});
       return false;
@@ -515,18 +523,18 @@ async function ensureMicInternal(){
     return true;
   }catch(e){
     const byName={
-      NotAllowedError:"マイクの許可が拒否されてるよ。アドレスバーの鍵マーク（またはブラウザの設定）からマイクを「許可」にして、もう一度試してね",
+      NotAllowedError:"マイクの許可が拒否されてるよ。ブラウザ／端末の設定からマイクを「許可」にして、もう一度試してね",
       PermissionDeniedError:"マイクの許可が拒否されてるよ。ブラウザの設定からマイクを「許可」にしてね",
       NotFoundError:"マイクが見つからないよ。マイク付きイヤホン等を繋いでからもう一度試してね",
       DevicesNotFoundError:"マイクが見つからないよ。マイク付きイヤホン等を繋いでからもう一度試してね",
       NotReadableError:"マイクを他のアプリが使ってるみたい。そのアプリを閉じてからもう一度試してね",
       TrackStartError:"マイクを他のアプリが使ってるみたい。そのアプリを閉じてからもう一度試してね",
-      OverconstrainedError:"この端末のマイク設定に対応できなかったよ。Chromeを更新して試してね",
+      OverconstrainedError:"この端末のマイク設定に対応できなかったよ。ブラウザを更新して試してね",
       SecurityError:"このページではマイクが許可されてないよ。httpsのページで開いてね",
       AbortError:"マイクの開始が中断されたよ。もう一度試してね",
-      NotSupportedError:"このブラウザはマイク取得に対応してないよ。Chromeを更新してね"
+      NotSupportedError:"このブラウザはマイク取得に対応してないよ。ブラウザを更新してね"
     };
-    const guide=(e&&byName[e.name])||("ブラウザの設定でマイクを許可するか、Chromeを更新してね。理由: "+(e&&e.message?e.message:e));
+    const guide=(e&&byName[e.name])||("ブラウザの設定でマイクを許可するか、ブラウザを更新してね。理由: "+(e&&e.message?e.message:e));
     $("micState").textContent="マイクが使えないよ（聞く専門で入るね）。"+guide;
     if(state.sig)state.sig.setMuted(true);
     updateMuteButton(); if(state.name)renderPeers();
@@ -967,7 +975,7 @@ function createPeer(info){
 async function createPeerInternal(info){
   if(state.peers.has(info.peer_id))return state.peers.get(info.peer_id);
   var PC=window.RTCPeerConnection||window.webkitRTCPeerConnection;
-  if(!PC)throw new Error("このブラウザは通話（WebRTC）に対応してないよ。Chromeを更新してね");
+  if(!PC)throw new Error("このブラウザは通話（WebRTC）に対応してないよ。ブラウザを更新してね");
   const pc=new PC({iceServers:state.ice});
   const peer={info,pc,isOfferer:state.myId<info.peer_id,restartAttempts:0,analyser:null,dummyTracks:[],
     pendingIce:[],everShared:!!info.sharing,volume:1,lastRttMs:null,statsBusy:false};
@@ -1269,7 +1277,10 @@ async function enter(server,code){
   }
   if(!code){notice("ルームコードを読み取れなかったよ。招待文を丸ごと貼ってね");return;}
   state.entering=true;
+  state.enterGen=(state.enterGen||0)+1;
+  var myGen=state.enterGen;
   $("create").disabled=true; $("join").disabled=true;
+  $("cancelRow").classList.remove("hidden");
   try{
     notice("");
     state.server=server; state.code=code; state.name=name;
@@ -1281,7 +1292,7 @@ async function enter(server,code){
     updateMuteButton();
     await ensureMic();
     updateMuteButton();
-    if(state.leaving)return; // マイク確認中に退出されたら入室しない
+    if(state.leaving||myGen!==state.enterGen)return; // キャンセルされたら入室しない
     $("lobby").classList.add("hidden");
     $("room").classList.remove("hidden");
     $("roomCode").textContent=code;
@@ -1292,6 +1303,7 @@ async function enter(server,code){
   }finally{
     state.entering=false;
     $("create").disabled=false; $("join").disabled=false;
+    $("cancelRow").classList.add("hidden");
   }
 }
 function inviteText(){
@@ -1322,6 +1334,14 @@ function updateShareButton(){
   $("share").textContent=state.sharing?"🖥 共有を止める":"🖥 画面を共有";
 }
 
+$("cancelEnter").onclick=()=>{
+  // マイク許可ダイアログ無応答でも詰まないよう、世代を進めて離脱する。
+  // getUserMedia自体は止められないが、解決時に世代不一致で止める。
+  state.enterGen=(state.enterGen||0)+1;
+  state.leaving=true;
+  state.micPromise=null;
+  notice("キャンセルしたよ",true);
+};
 $("create").onclick=()=>{enter(PUBLIC_URL,generateCode()).catch(e=>notice("部屋を作れなかったよ: "+(e&&e.message?e.message:e)));};
 $("join").onclick=()=>{
   const parsed=parseInvite($("invite").value);
@@ -1531,7 +1551,7 @@ if(inviteCode){
   if(!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia))missing.push("マイク");
   if(missing.length){
     var el=document.getElementById("notice");
-    if(el)el.textContent="このブラウザでは "+missing.join("・")+" が使えないみたい。Chromeを更新すると使えるよ。画面共有の受信だけでも試せるよ。";
+    if(el)el.textContent="このブラウザでは "+missing.join("・")+" が使えないみたい。ブラウザを更新すると使えるよ。画面共有の受信だけでも試せるよ。";
   }
 })();
 </script>

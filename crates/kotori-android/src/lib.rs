@@ -66,6 +66,9 @@ struct Shared {
     video: Option<(u32, u32, Vec<u8>)>,
     /// 最新フレームの寸法。video を取り出した後も videoWidth/Height 用に残す。
     video_dims: (u32, u32),
+    /// pollVideoFrame で取り出したフレームの寸法。videoWidth/Height は
+    /// こちらを返す（次フレーム到着で寸法だけ先に変わる不整合防止）。
+    taken_video_dims: (u32, u32),
     /// 相手画面スロットの持ち主。同時に複数人が共有しても表示は
     /// 最初に共有した相手に固定し、混線させない（止めたら次の人へ）。
     screen_owner: Option<PeerId>,
@@ -98,6 +101,7 @@ impl Shared {
             audio: VecDeque::new(),
             video: None,
             video_dims: (0, 0),
+            taken_video_dims: (0, 0),
             screen_owner: None,
             video_epoch: 0,
             video_shown: false,
@@ -124,6 +128,7 @@ impl Shared {
         self.audio.clear();
         self.video = None;
         self.video_dims = (0, 0);
+        self.taken_video_dims = (0, 0);
         self.screen_owner = None;
         self.video_epoch += 1;
         self.video_shown = false;
@@ -153,6 +158,8 @@ impl Shared {
                 self.screen_owner = next;
                 self.video = None;
                 self.video_dims = (0, 0);
+                self.taken_video_dims = (0, 0);
+                self.taken_video_dims = (0, 0);
                 self.video_shown = false;
                 self.last_video_frame_at = None;
                 self.video_epoch += 1;
@@ -485,11 +492,11 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                     "切断されました。自動で再接続します…（{attempt}回目、{delay_secs}秒後）"
                 );
             }
-            CallEvent::Disconnected => {
+            CallEvent::Disconnected(reason) => {
                 let Some(mut shared) = lock_shared_current(generation) else {
                     break;
                 };
-                shared.reset("切断されました");
+                shared.reset(reason.as_deref().unwrap_or("切断されました"));
             }
         }
     }
@@ -772,7 +779,14 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_pollVideoFrame(
     env: JNIEnv,
     _this: JObject,
 ) -> jbyteArray {
-    let frame = lock_shared().video.take();
+    let frame = {
+        let mut shared = lock_shared();
+        let frame = shared.video.take();
+        if let Some((width, height, _)) = &frame {
+            shared.taken_video_dims = (*width, *height);
+        }
+        frame
+    };
     let Some((_width, _height, rgba)) = frame else {
         return std::ptr::null_mut();
     };
@@ -788,7 +802,7 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_videoWidth(
     _env: JNIEnv,
     _this: JObject,
 ) -> jint {
-    lock_shared().video_dims.0 as jint
+    lock_shared().taken_video_dims.0 as jint
 }
 
 /// NativeBridge.noInputSignal() に対応。NO INPUT SIGNAL 表示の要否。
@@ -817,7 +831,7 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_videoHeight(
     _env: JNIEnv,
     _this: JObject,
 ) -> jint {
-    lock_shared().video_dims.1 as jint
+    lock_shared().taken_video_dims.1 as jint
 }
 
 #[cfg(test)]
@@ -992,13 +1006,13 @@ mod tests {
         }
         let runtime = Runtime::new().unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.try_send(CallEvent::Disconnected).unwrap();
+        tx.try_send(CallEvent::Disconnected(None)).unwrap();
         drop(tx);
         runtime.block_on(event_loop(rx, 41));
         assert!(lock_shared().joined, "旧世代の切断で再入室後の状態が消えた");
 
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.try_send(CallEvent::Disconnected).unwrap();
+        tx.try_send(CallEvent::Disconnected(None)).unwrap();
         drop(tx);
         runtime.block_on(event_loop(rx, 42));
         let mut shared = lock_shared();

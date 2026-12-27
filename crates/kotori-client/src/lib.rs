@@ -93,7 +93,8 @@ pub enum CallEvent {
         attempt: u32,
         delay_secs: u64,
     },
-    Disconnected,
+    /// 終了理由（満員で追い出された等）。意図的な退出・通常切断は None。
+    Disconnected(Option<String>),
 }
 
 /// コマンドキューの上限。音声20msフレーム換算で約1秒分。
@@ -115,6 +116,9 @@ const SCREEN_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1_200);
 enum Command {
     SetMuted(bool),
     SetSharing(bool, ScreenShareProfile),
+    /// 世代を進めずにキーフレーム再送を要求する（後入り者・fps変更用）。
+    /// 保持フレームを無効化しないので静止画面でも届く。
+    RequestKeyframe(ScreenShareProfile),
     AudioPcm {
         pcm: Vec<i16>,
         generation: u64,
@@ -181,6 +185,16 @@ impl CallHandle {
             *slot = profile;
         }
         let _ = self.cmd.try_send(Command::SetSharing(sharing, profile));
+    }
+
+    /// 共有世代を進めずに、保持フレームのキーフレーム再送を要求する。
+    /// 後入り者への送り直し・fps/プロファイル変更用。`set_sharing(true)` は
+    /// 開始・モニタ切替（保持フレーム破棄）専用。
+    pub fn request_keyframe(&self, profile: ScreenShareProfile) {
+        if let Ok(mut slot) = self.gate.sharing_profile.lock() {
+            *slot = profile;
+        }
+        let _ = self.cmd.try_send(Command::RequestKeyframe(profile));
     }
 
     /// マイク PCM（48kHz モノラル）を渡す。20ms 単位に切って送る。
@@ -365,7 +379,9 @@ async fn run_actor(
     // 定期的に再送する（Android の MediaProjection や Windows の
     // キャプチャは画面が変わらないとフレームを出さないため、そのままだと
     // 受信側が数秒で NO INPUT SIGNAL にしてしまう）。
-    let mut retained_screen: Option<(Arc<Vec<u8>>, u32, u32)> = None;
+    // 世代付き: 停止→即再開／モニタ切替で旧画面を送り直さないため、
+    // 現在の共有世代と一致する保持フレームだけ再送する。
+    let mut retained_screen: Option<(u64, Arc<Vec<u8>>, u32, u32)> = None;
     let mut last_screen_sent_at: Option<Instant> = None;
     // 後入り・再接続した相手向けに次フレームをキーフレームにする。
     let mut screen_keyframe_needed = false;
@@ -373,6 +389,7 @@ async fn run_actor(
     let mut attempt: u32 = 0;
     let mut ever_joined = false;
     let mut room_full_since: Option<Instant> = None;
+    let mut terminal_reason: Option<String> = None;
 
     // 切断したら同じ部屋へ自動で再入室する（Wi-Fi の瞬断対策）。
     'reconnect: loop {
@@ -520,6 +537,9 @@ async fn run_actor(
                             let _ = tx.send(Err(message.clone()));
                             join_rejected = true;
                         } else if code == "room_full" {
+                            // 理由を Disconnected に載せて「切断しました」で
+                            // 上書きされないようにする。
+                            terminal_reason = Some(message.clone());
                             join_rejected = true;
                         }
                     }
@@ -604,7 +624,11 @@ async fn run_actor(
                             || last_screen_sent_at
                                 .map_or(true, |at| at.elapsed() >= SCREEN_KEEPALIVE_INTERVAL);
                         if due {
-                            if let Some((data, width, height)) = retained_screen.clone() {
+                            if let Some((_gen, data, width, height)) = retained_screen.clone()
+                                .filter(|(gen, ..)| {
+                                    *gen == gate.screen_generation.load(Ordering::SeqCst)
+                                })
+                            {
                                 if send_screen_frame(
                                     &mut peers,
                                     &mut h264_enc,
@@ -642,6 +666,10 @@ async fn run_actor(
                         Some(Command::SetSharing(s, profile)) => {
                             sharing = s;
                             if s {
+                                // 開始・モニタ切替: 旧画面の保持フレームは破棄
+                                // （新モニタの初フレームが来るまで送らない）。
+                                retained_screen = None;
+                                last_screen_sent_at = None;
                                 screen_keyframe_needed = true;
                             } else {
                                 retained_screen = None;
@@ -654,6 +682,15 @@ async fn run_actor(
                             }
                             if let Some(msg) = session.set_sharing(s) {
                                 let _ = out_tx.try_send(msg);
+                            }
+                        }
+                        Some(Command::RequestKeyframe(profile)) => {
+                            if sharing {
+                                screen_keyframe_needed = true;
+                                pacer.set_profile(profile);
+                                if h264_enc.as_ref().map(|e| e.profile()) != Some(pacer.profile()) {
+                                    h264_enc = H264Encoder::new(pacer.profile()).ok();
+                                }
                             }
                         }
                         Some(Command::AudioPcm { pcm, generation }) => {
@@ -716,7 +753,7 @@ async fn run_actor(
                             // 相手がいない間も保持しておく（後入り者へ
                             // キーフレームで送り直すため）。参照共有なので
                             // 毎フレームのコピーは起きない。
-                            retained_screen = Some((data.clone(), width, height));
+                            retained_screen = Some((generation, data.clone(), width, height));
                             if peers.is_empty() { continue; }
                             if !pacer.should_send(Instant::now()) { continue; }
                             if send_screen_frame(
@@ -790,7 +827,7 @@ async fn run_actor(
         }
     }
 
-    let _ = events.try_send(CallEvent::Disconnected);
+    let _ = events.try_send(CallEvent::Disconnected(terminal_reason));
 }
 
 /// 画面フレームをエンコードして全ピアへ送る。送れたら true。

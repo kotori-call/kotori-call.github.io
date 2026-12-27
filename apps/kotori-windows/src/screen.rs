@@ -269,7 +269,9 @@ impl Drop for ScreenCapture {
 pub struct CaptureRequest {
     pub tx: SyncSender<ScreenFrame>,
     pub fps: u32,
-    pub epoch: Arc<AtomicU64>,
+    /// 開始時点の共有世代の値。送出時点で読み直すと停止／切替後に
+    /// 旧スレッドの保持フレームへ新世代が付いてしまうため値で持つ。
+    pub epoch: u64,
     /// 共有するモニタ（`list_displays` の index。範囲外なら先頭へ戻す）。
     pub display_index: usize,
     /// 静止画面の再送要求フラグ（通話側と共有。立てると保持フレームを送り直す）。
@@ -359,7 +361,7 @@ pub fn start(request: CaptureRequest) -> Result<ScreenCapture, String> {
                 }
                 None => clean.clone(),
             };
-            offer_frame(&tx, (epoch.load(Ordering::SeqCst), frame, width, height))
+            offer_frame(&tx, (epoch, frame, width, height))
         };
         while !stop_thread.load(Ordering::Relaxed) {
             let interval = Duration::from_secs_f64(

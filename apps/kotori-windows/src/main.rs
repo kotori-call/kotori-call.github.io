@@ -355,6 +355,7 @@ impl MediaGate {
     }
 
     /// キャプチャ側コールバックへ渡す世代カウンタ（取得時点の世代を付ける）。
+    #[cfg_attr(not(feature = "audio"), allow(dead_code))]
     fn epoch_handle(&self) -> Arc<AtomicU64> {
         self.epoch.clone()
     }
@@ -1168,10 +1169,18 @@ fn spawn_call_thread(
                                     }
                                     sharing_state = Some((profile, epoch));
                                     if let Some(h) = &handle {
-                                        h.set_sharing(
-                                            true,
-                                            keyframe_variant_profile(profile, keyframe_variant),
-                                        );
+                                        if restarted {
+                                            h.set_sharing(
+                                                true,
+                                                keyframe_variant_profile(profile, keyframe_variant),
+                                            );
+                                        } else {
+                                            // fps変更等: 世代を進めず保持フレームを残す
+                                            h.request_keyframe(keyframe_variant_profile(
+                                                profile,
+                                                keyframe_variant,
+                                            ));
+                                        }
                                     }
                                 } else {
                                     if !s {
@@ -1305,23 +1314,23 @@ fn spawn_call_thread(
                                     (sharing_state, &handle)
                                 {
                                     keyframe_variant = !keyframe_variant;
-                                    h.set_sharing(
-                                        true,
-                                        keyframe_variant_profile(profile, keyframe_variant),
-                                    );
+                                    h.request_keyframe(keyframe_variant_profile(
+                                        profile,
+                                        keyframe_variant,
+                                    ));
                                     screen_resend.store(true, Ordering::SeqCst);
                                 }
                             }
                             Some(CallEvent::Error(e)) => {
                                 let _ = event_tx.send(UiEvent::Status(e));
                             }
-                            Some(CallEvent::Disconnected) => {
+                            Some(CallEvent::Disconnected(reason)) => {
                                 handle = None;
                                 audio_epoch = None;
                                 screen_epoch = None;
                                 sharing_state = None;
                                 decoders.clear();
-                                let _ = event_tx.send(UiEvent::Disconnected(None));
+                                let _ = event_tx.send(UiEvent::Disconnected(reason));
                             }
                             Some(CallEvent::Joined { peers, .. }) => {
                                 // 再入室では peer_id が変わるのでデコーダも作り直す
@@ -1944,7 +1953,7 @@ impl KotoriApp {
         // 上限付きキュー＋最新優先: BGRAは大きいので古いフレームを溜めない。
         let epoch = self.screen_gate.begin();
         self.screen_gate.open();
-        self.screen_resend.store(false, Ordering::SeqCst);
+        self.screen_resend.store(true, Ordering::SeqCst);
         let (tx, rx) = sync_channel::<screen::ScreenFrame>(SCREEN_FRAME_QUEUE);
         let cmd_tx = self.cmd_tx.clone();
         let screen_gate = self.screen_gate.clone();
@@ -1975,7 +1984,7 @@ impl KotoriApp {
         match screen::start(screen::CaptureRequest {
             tx,
             fps: profile.max_fps,
-            epoch: self.screen_gate.epoch_handle(),
+            epoch,
             display_index: self.selected_display,
             resend: self.screen_resend.clone(),
         }) {
@@ -2063,6 +2072,21 @@ impl KotoriApp {
 impl eframe::App for KotoriApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events(ctx);
+        // キャプチャスレッドが復旧できず死んだら共有を自動停止する。
+        // 止めないと保持フレームが「共有中」のまま無期限に再送され、
+        // 相手には凍った画面が見え続ける（NO INPUT にもならない）。
+        if self.sharing {
+            if let Some(error) = self.screen_capture.as_ref().and_then(|c| c.error()) {
+                self.sharing = false;
+                self.screen_capture = None;
+                self.share_started_at = None;
+                self.screen_gate.close();
+                let profile = self.controller.profile();
+                let _ = self.cmd_tx.send(UiCommand::SetSharing(false, profile, 0));
+                self.status = format!("⚠ {error}。画面共有を止めました");
+                self.push_notice(self.status.clone());
+            }
+        }
         self.handle_shortcuts(ctx);
         self.prune_notices();
         // 全画面表示中は相手画面だけを出す（ズーム・M/Vキー・通知はそのまま使える）。

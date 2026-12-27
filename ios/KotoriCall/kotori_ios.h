@@ -16,13 +16,13 @@ extern "C" {
 /// 返った文字列は kotori_free_string で解放すること。
 char *kotori_version(void);
 
-/// 「部屋を作る」用のランダムなルームコード（6文字）。
+/// 「部屋を作る」用の秘密ルームコード（20文字）。
 /// 返った文字列は kotori_free_string で解放すること。
 char *kotori_generate_room_code(void);
 
-/// 部屋へ入る。接続完了（または失敗）までブロックする（最大15秒）ので、
+/// 部屋へ入る。接続完了（または失敗）までブロックする（最大20秒超）ので、
 /// バックグラウンドキューから呼ぶこと。
-/// server_url は "ws://host:8080/ws" 形式。成功したら true。
+/// server_url は "mqtts://…"（既定）や "ws://host:8080/ws" 形式。成功したら true。
 bool kotori_join_room(const char *server_url, const char *room_code,
                       const char *display_name);
 

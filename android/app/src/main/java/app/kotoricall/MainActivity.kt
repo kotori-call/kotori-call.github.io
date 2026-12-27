@@ -51,6 +51,7 @@ import android.widget.Toast
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.nio.ByteBuffer
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
@@ -110,7 +111,9 @@ class MainActivity : Activity() {
     /** 画面スロット世代の前回値。変わったら古い相手画面を消す。 */
     private var lastVideoEpoch: Long = -1L
     /** 接続中のキャンセル要求。入室スレッド完了時に退出へ回す。 */
-    @Volatile private var joinCancelRequested = false
+    private var joinCancelRequested: Boolean
+        get() = stateJoinCancelRequested
+        set(v) { stateJoinCancelRequested = v }
     /** 部屋作成失敗時に戻す前の招待情報（失敗で前の招待を消さない）。 */
     private var pendingRestoreServer: String? = null
     private var pendingRestoreCode: String? = null
@@ -122,15 +125,26 @@ class MainActivity : Activity() {
 
     private var nativeOk = false
     private var nativeError: String? = null
-    @Volatile private var joined = false
-    @Volatile private var joining = false
+    // 通話状態は companion（プロセス単位）に置く。Activity再生成で
+    // 失うと、通話・マイク・共有が生きているのにミュート／退出／
+    // 共有停止が押せなくなるため（プライバシー直結）。
+    private var joined: Boolean
+        get() = stateJoined
+        set(v) { stateJoined = v }
+    private var joining: Boolean
+        get() = stateJoining
+        set(v) { stateJoining = v }
     /** 退出処理中。完了前に再入室すると古い退出が新しい通話を殺すため止める。 */
-    @Volatile private var leaving = false
+    private var leaving: Boolean
+        get() = stateLeaving
+        set(v) { stateLeaving = v }
     /** マイク権限待ちの「部屋を作る」か（許可後に生成コードで入室する）。 */
     private var pendingCreate = false
     /** 通知権限は1回の起動で1度だけ聞く（拒否後に毎回聞き直さない）。 */
     private var notificationPermissionAsked = false
-    @Volatile private var muted = false
+    private var muted: Boolean
+        get() = stateMuted
+        set(v) { stateMuted = v }
     /**
      * 音声出力先。true=スピーカー、false=イヤホン系（Bluetooth/有線）。
      * 通話開始時はイヤホンが繋がっていればそちら、無ければスピーカー。
@@ -138,7 +152,9 @@ class MainActivity : Activity() {
      */
     @Volatile private var speakerOn = true
     /** 音声スレッドが動いている間だけ経路切替を適用する。 */
-    @Volatile private var audioActive = false
+    private var audioActive: Boolean
+        get() = stateAudioActive
+        set(v) { stateAudioActive = v }
     /** Bluetooth許可待ちで保留中の経路切替（許可後に適用する）。 */
     private var pendingBluetoothRoute = false
     /** SCOが一度接続できたか（接続前のDISCONNECTED通知で誤って戻さない）。 */
@@ -152,7 +168,7 @@ class MainActivity : Activity() {
      * 古いマイク/再生スレッドが新しい通話へ混ざらない（読み取りで
      * ブロック中の古いスレッドも、戻った時点で世代不一致で捨てる）。
      */
-    private val audioGeneration = AtomicInteger(0)
+    private val audioGeneration: AtomicInteger get() = stateAudioGeneration
     private var micThread: Thread? = null
     private var playbackThread: Thread? = null
     /** 画面共有の同意画面を表示中（連打で同意画面を重ねない）。 */
@@ -205,6 +221,7 @@ class MainActivity : Activity() {
             ) ?: return
             if (state == AudioManager.SCO_AUDIO_STATE_CONNECTED) {
                 scoWasConnected = true
+                clearLocalMessageIf("Bluetooth")
             }
             if ((state == AudioManager.SCO_AUDIO_STATE_ERROR ||
                     (state == AudioManager.SCO_AUDIO_STATE_DISCONNECTED &&
@@ -892,6 +909,24 @@ class MainActivity : Activity() {
 
     private fun refreshUi() {
         if (!nativeOk) return
+        // Activity再生成後の引き取り: Rust側は入室中なのにこの
+        // インスタンスが音声を持っていなければ、入力欄と音声
+        // スレッドを張り替えてミュート／退出／共有停止を戻す。
+        if (NativeBridge.isJoined() && audioOwner?.get() !== this && !leaving) {
+            joined = true
+            if (savedServer.isNotEmpty()) serverInput.setText(savedServer)
+            if (savedRoom.isNotEmpty()) {
+                roomInput.setText(savedRoom)
+                roomCodeLabel.text = savedRoom
+            }
+            if (savedName.isNotEmpty()) nameInput.setText(savedName)
+            knownPeers = null
+            lastVideoEpoch = NativeBridge.videoEpoch()
+            NativeBridge.setMuted(muted)
+            startAudioThreads()
+        }
+        // 前面サービスが実際に立ったら開始失敗警告は役目終了。
+        if (CallService.isInCall) clearLocalMessageIf("前面サービス")
         // サーバー側で切断されたら、入室中表示・ボタン・マイクを未接続へ戻す。
         // 戻さないと「退出」を押すまで再入室できないまま固まる。
         if (joined && !joining && !leaving && !NativeBridge.isJoined()) {
@@ -1020,6 +1055,16 @@ class MainActivity : Activity() {
         roomInput.isEnabled = inputsEnabled
         nameInput.isEnabled = inputsEnabled
         pasteInviteButton.isEnabled = inputsEnabled
+    }
+
+    /** 復旧済みの古い警告だけ消す（クリックリスナ残留も一緒に外す）。 */
+    private fun clearLocalMessageIf(vararg keys: String) {
+        if (::localMessage.isInitialized &&
+            keys.any { localMessage.text.contains(it) }
+        ) {
+            localMessage.text = ""
+            localMessage.setOnClickListener(null)
+        }
     }
 
     private fun toast(message: String) {
@@ -1217,6 +1262,9 @@ class MainActivity : Activity() {
         }
         joining = true
         joinCancelRequested = false
+        savedServer = serverUrl
+        savedRoom = roomCode
+        savedName = displayName
         updateButtons()
         // 音声のみ通話でも前面サービス（microphone）を入室時から開始する。
         // 接続待ちの間に画面を閉じられてもプロセスとマイクを守るため、
@@ -1230,8 +1278,10 @@ class MainActivity : Activity() {
             val ok = NativeBridge.joinRoom(serverUrl, roomCode, displayName)
             runOnUiThread {
                 joining = false
-                if (isFinishing || isDestroyed) {
-                    // 接続中に画面が閉じられたら、通話も前面サービスも残さない。
+                if (isFinishing) {
+                    // 接続中に本当に閉じられたら、通話も前面サービスも残さない。
+                    // 再生成（isDestroyed のみ）は離脱ではないので殺さず、
+                    // 新インスタンスが refreshUi で引き取る。
                     joined = false
                     CallService.stopCall(this)
                     if (ok) {
@@ -1311,6 +1361,8 @@ class MainActivity : Activity() {
         if (!joined || leaving) return
         joined = false
         leaving = true
+        localMessage.text = ""
+        localMessage.setOnClickListener(null)
         // ミュート状態は次回入室でも保持する。
         stopAudioThreads()
         // 退出で前面サービスも止める（共有中でも一緒に止まる）。
@@ -1473,6 +1525,7 @@ class MainActivity : Activity() {
         // 新しい世代を発行する。古い世代のスレッドは次に目覚めた時点で
         // 世代不一致となり、何も送らずに終わる（二重送信・二重再生防止）。
         val generation = audioGeneration.incrementAndGet()
+        audioOwner = WeakReference(this)
         audioActive = true
         scoWasConnected = false
         // イヤホンが繋がっていればそちら、無ければスピーカーから始める。
@@ -1486,6 +1539,7 @@ class MainActivity : Activity() {
     }
 
     private fun stopAudioThreads() {
+        if (audioOwner?.get() === this) audioOwner = null
         // 世代を進めて既存スレッドを無効化する（参照を切るだけでは
         // ブロック中の古いスレッドが生き残って二重化しうる）。
         audioGeneration.incrementAndGet()
@@ -1848,6 +1902,19 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        // プロセス単位の通話状態（Activity再生成で引き取る）。
+        @Volatile private var stateJoined = false
+        @Volatile private var stateJoining = false
+        @Volatile private var stateLeaving = false
+        @Volatile private var stateMuted = false
+        @Volatile private var stateAudioActive = false
+        @Volatile private var stateJoinCancelRequested = false
+        private val stateAudioGeneration = AtomicInteger(0)
+        @Volatile private var savedServer = ""
+        @Volatile private var savedRoom = ""
+        @Volatile private var savedName = ""
+        @Volatile private var audioOwner: WeakReference<MainActivity>? = null
+
         /** ログイン不要モードの公開ブローカー（kotori-protocol と同じ値）。 */
         const val PUBLIC_SIGNALING_URL = "mqtts://broker.emqx.io:8084/mqtt"
 

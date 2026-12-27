@@ -476,11 +476,11 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                     "切断されました。自動で再接続します…（{attempt}回目、{delay_secs}秒後）"
                 );
             }
-            CallEvent::Disconnected => {
+            CallEvent::Disconnected(reason) => {
                 let Some(mut shared) = lock_shared_current(generation) else {
                     break;
                 };
-                shared.reset("切断されました");
+                shared.reset(reason.as_deref().unwrap_or("切断されました"));
             }
         }
     }
@@ -575,9 +575,9 @@ pub extern "C" fn kotori_generate_room_code() -> *mut c_char {
     into_c_string(RoomCode::generate_secret().as_str())
 }
 
-/// 部屋へ入る。接続完了（または失敗）までブロックする（最大15秒）ので、
+/// 部屋へ入る。接続完了（または失敗）までブロックする（最大20秒超）ので、
 /// Swift 側はバックグラウンドキューから呼ぶこと。
-/// server_url は "ws://host:8080/ws" 形式。成功したら true。
+/// server_url は "mqtts://…"（既定）や "ws://host:8080/ws" 形式。成功したら true。
 ///
 /// # Safety
 /// 各ポインタは NUL 終端の有効な UTF-8 文字列か NULL であること。
@@ -592,9 +592,11 @@ pub unsafe extern "C" fn kotori_join_room(
         unsafe { read_c_string(room_code) },
         unsafe { read_c_string(display_name) },
     ) else {
+        lock_shared().note = "接続失敗: 入力が読み取れませんでした".into();
         return false;
     };
     if JOINING.swap(true, Ordering::SeqCst) {
+        lock_shared().note = "接続処理中です。少し待ってね".into();
         return false; // 接続処理中
     }
     // 退出処理中なら完了まで待ってから入る（古い退出に殺されない）。
@@ -788,8 +790,10 @@ pub unsafe extern "C" fn kotori_poll_video_frame(
             *out_len = rgba.len();
         }
     }
-    let ptr = rgba.as_mut_ptr();
-    std::mem::forget(rgba);
+    // 容量=len を仮定しないよう boxed slice で渡す（free 側と対）。
+    let mut boxed = rgba.into_boxed_slice();
+    let ptr = boxed.as_mut_ptr();
+    std::mem::forget(boxed);
     ptr
 }
 
@@ -802,8 +806,8 @@ pub unsafe extern "C" fn kotori_free_buffer(ptr: *mut u8, len: usize) {
     if ptr.is_null() || len == 0 {
         return;
     }
-    // poll 側は Vec<u8>（len == capacity の RGBA フレーム）を forget している。
-    drop(unsafe { Vec::from_raw_parts(ptr, len, len) });
+    // poll 側は Box<[u8]> を forget している。
+    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)) });
 }
 
 /// このクレートが返した文字列を解放する。NULL 可。
@@ -947,13 +951,13 @@ mod tests {
         }
         let runtime = Runtime::new().unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.try_send(CallEvent::Disconnected).unwrap();
+        tx.try_send(CallEvent::Disconnected(None)).unwrap();
         drop(tx);
         runtime.block_on(event_loop(rx, 41));
         assert!(lock_shared().joined, "旧世代の切断で再入室後の状態が消えた");
 
         let (tx, rx) = tokio::sync::mpsc::channel(4);
-        tx.try_send(CallEvent::Disconnected).unwrap();
+        tx.try_send(CallEvent::Disconnected(None)).unwrap();
         drop(tx);
         runtime.block_on(event_loop(rx, 42));
         let mut shared = lock_shared();
