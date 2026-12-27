@@ -61,10 +61,72 @@ pub fn resample(samples: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
 }
 
 /// 受信音声の再生バッファ（48kHz モノラル）。複数ピア分は加算ミックスする。
-pub type PlaybackBuffer = Arc<Mutex<VecDeque<i16>>>;
+/// 送信者ごとに「その人の音声がバッファのどこまで入っているか」を持ち、
+/// 同じ人の連続フレームは末尾へ連結し、別人の同時刻分だけ重ねる。
+/// （位置を持たないと、ジッタで同じ人のフレームが短時間に複数届いた
+/// ときに自分の声同士が重なって二重・歪みに聞こえる。）
+#[derive(Default)]
+pub struct PlaybackMixer {
+    pub samples: VecDeque<i16>,
+    sender_ends: Vec<(String, usize)>,
+}
+
+impl PlaybackMixer {
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// 先頭から `count` サンプル消費済みにする（送信者位置もずらす）。
+    pub fn consume(&mut self, count: usize) {
+        let count = count.min(self.samples.len());
+        self.samples.drain(..count);
+        for (_, end) in &mut self.sender_ends {
+            *end = end.saturating_sub(count);
+        }
+        self.sender_ends.retain(|(_, end)| *end > 0);
+    }
+
+    pub fn push(&mut self, from: &str, pcm: &[i16]) {
+        // 溜まりすぎたら古い分を捨てて遅延を抑える（最大約0.5秒）
+        if self.samples.len() > 24_000 {
+            let excess = self.samples.len() - 24_000;
+            self.consume(excess);
+        }
+        let start = self
+            .sender_ends
+            .iter()
+            .find(|(id, _)| id == from)
+            .map(|(_, end)| *end)
+            .unwrap_or(0)
+            .min(self.samples.len());
+        let needed = start + pcm.len();
+        if needed > self.samples.len() {
+            self.samples.resize(needed, 0);
+        }
+        for (i, sample) in pcm.iter().enumerate() {
+            self.samples[start + i] = self.samples[start + i].saturating_add(*sample);
+        }
+        if let Some(entry) = self.sender_ends.iter_mut().find(|(id, _)| id == from) {
+            entry.1 = needed;
+        } else {
+            // 送信者IDが増え続けても際限なく溜めない
+            if self.sender_ends.len() >= 32 {
+                self.sender_ends
+                    .retain(|(_, end)| *end > self.samples.len() / 2);
+            }
+            self.sender_ends.push((from.to_string(), needed));
+        }
+    }
+}
+
+pub type PlaybackBuffer = Arc<Mutex<PlaybackMixer>>;
 
 pub fn new_playback_buffer() -> PlaybackBuffer {
-    Arc::new(Mutex::new(VecDeque::new()))
+    Arc::new(Mutex::new(PlaybackMixer::default()))
 }
 
 /// 全体音量の上限（％）。100％が等倍で、少しだけ大きくできる。
@@ -100,20 +162,9 @@ pub fn apply_gain(sample: i16, percent: u32) -> i16 {
     ((sample as i32 * percent) / 100).clamp(i16::MIN as i32, i16::MAX as i32) as i16
 }
 
-pub fn push_playback(buffer: &PlaybackBuffer, pcm: &[i16]) {
+pub fn push_playback(buffer: &PlaybackBuffer, from: &str, pcm: &[i16]) {
     if let Ok(mut buf) = buffer.lock() {
-        // 溜まりすぎたら古い分を捨てて遅延を抑える（最大約0.5秒）
-        if buf.len() > 24_000 {
-            let excess = buf.len() - 24_000;
-            buf.drain(..excess);
-        }
-        for (i, sample) in pcm.iter().enumerate() {
-            if i < buf.len() {
-                buf[i] = buf[i].saturating_add(*sample);
-            } else {
-                buf.push_back(*sample);
-            }
-        }
+        buf.push(from, pcm);
     }
 }
 
@@ -628,7 +679,7 @@ mod device {
         for frame in data.chunks_mut(channels.max(1)) {
             let idx = *pos as usize;
             let sample = if idx < buf.len() {
-                apply_gain(buf[idx], gain_percent)
+                apply_gain(buf.samples[idx], gain_percent)
             } else {
                 0
             };
@@ -638,7 +689,7 @@ mod device {
             *pos += step;
         }
         let consumed = (*pos as usize).min(buf.len());
-        buf.drain(..consumed);
+        buf.consume(consumed);
         *pos -= consumed as f64;
         if buf.is_empty() {
             *pos = 0.0;
@@ -732,10 +783,15 @@ mod tests {
     #[test]
     fn playback_mixes_and_caps() {
         let buf = new_playback_buffer();
-        push_playback(&buf, &[1000, 2000]);
-        push_playback(&buf, &[500]);
+        push_playback(&buf, "a", &[1000, 2000]);
+        // 別送信者の同時刻分は重なる
+        push_playback(&buf, "b", &[500]);
+        // 同じ送信者の連続フレームは重ならず末尾へ連結する
+        push_playback(&buf, "a", &[300]);
         let locked = buf.lock().unwrap();
-        assert_eq!(locked[0], 1500);
-        assert_eq!(locked[1], 2000);
+        assert_eq!(locked.samples[0], 1500);
+        assert_eq!(locked.samples[1], 2000);
+        assert_eq!(locked.samples[2], 300);
+        assert_eq!(locked.len(), 3);
     }
 }

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.6 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.7 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -35,7 +35,7 @@
   .videoFrame.zoomed:active{cursor:grabbing}
   .videoFrame.zoomed video{will-change:transform}
   video{width:100%;height:100%;min-height:180px;background:#111;border-radius:12px;aspect-ratio:16/9;object-fit:contain;display:block;transform-origin:center center;touch-action:none}
-  .noSignal{position:absolute;top:0;right:0;bottom:0;left:0;display:flex;align-items:center;justify-content:center;background:#111;color:#FAF6EE;border-radius:12px;font-weight:700;letter-spacing:3px;font-size:20px;touch-action:none}
+  .noSignal{position:absolute;top:0;right:0;bottom:0;left:0;display:flex;align-items:center;justify-content:center;background:#111;color:#FAF6EE;border-radius:12px;font-weight:700;letter-spacing:3px;font-size:20px;touch-action:pan-y}
   .noSignal.hidden{display:none}
   figcaption{font-size:14px;color:var(--brown)}
   .small{font-size:13px;color:var(--brown)}
@@ -49,9 +49,13 @@
   button.fullscreenBtn{min-height:40px;padding:8px 14px;font-size:14px;flex:none}
   .videoFrame:fullscreen{width:100%;height:100%;border-radius:0}
   .videoFrame:-webkit-full-screen{width:100%;height:100%;border-radius:0}
+  .videoFrame:-moz-full-screen{width:100%;height:100%;border-radius:0}
+  .videoFrame:-ms-fullscreen{width:100%;height:100%;border-radius:0}
   button.fsExitBtn{display:none;position:absolute;top:12px;right:12px;z-index:10;min-height:48px;padding:12px 20px;font-size:16px;font-weight:700;background:rgba(40,40,40,.85);color:#FAF6EE}
   .videoFrame:fullscreen button.fsExitBtn{display:block}
   .videoFrame:-webkit-full-screen button.fsExitBtn{display:block}
+  .videoFrame:-moz-full-screen button.fsExitBtn{display:block}
+  .videoFrame:-ms-fullscreen button.fsExitBtn{display:block}
   ul#chatLog{list-style:none;padding:8px;margin:8px 0;border:1px solid var(--line);border-radius:10px;background:#fff;max-height:240px;overflow-y:auto}
   ul#chatLog li{padding:4px 8px;margin:4px 0;border-radius:8px;word-break:break-word;white-space:pre-wrap}
   ul#chatLog li.own{background:#EFE8D8;text-align:right}
@@ -66,7 +70,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.6</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.7</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -167,15 +171,29 @@ function fillRandom(bytes){
 var playRetryEls=new Set();
 function updatePlayState(){
   var el=$("playState");
-  if(el)el.textContent=playRetryEls.size?"🔇 音声の自動再生がブロックされてるよ。画面をタップ／クリックすると再生するね":"";
+  if(el)el.textContent=playRetryEls.size?"🔇 自動再生がブロックされてるよ。画面をタップ／クリックすると再生するね":"";
 }
 function safePlay(el){
+  // 退出済み相手の要素を再登録しない（相手がいないのに
+  // 「自動再生ブロック」表示が残るのを防ぐ）。
+  var isCurrent=function(){
+    try{
+      for(const p of state.peers.values())
+        if(p.audioEl===el||p.videoEl===el)return true;
+    }catch(e){}
+    return false;
+  };
   try{
     var r=el.play();
     if(r&&r.catch)r.then(function(){playRetryEls.delete(el);updatePlayState();},
-      function(){playRetryEls.add(el);updatePlayState();});
+      function(e){
+        // srcObject差し替え・退出で中断された分（AbortError）は
+        // 自動再生ブロックではないので表示しない。
+        if(e&&e.name==="AbortError")return;
+        if(isCurrent()){playRetryEls.add(el);updatePlayState();}
+      });
     else{playRetryEls.delete(el);updatePlayState();}
-  }catch(e){playRetryEls.add(el);updatePlayState();}
+  }catch(e){if(isCurrent()){playRetryEls.add(el);updatePlayState();}}
 }
 // 自動再生がブロックされた音声・映像は、次のタップ/クリックで再試行する
 ["pointerdown","click","keydown"].forEach(function(ev){
@@ -705,6 +723,9 @@ function stopMeter(){
 // A4: 退出時にマイクトラックとメーターを止める（ミュート状態は保持し、
 // 再入室で ensureMic が取り直す）
 function stopMic(){
+  // 許可ダイアログ表示中に退出した場合、古い取得promiseを残すと
+  // 再入室時にそれを返してしまい、許可しても聞く専門になる。
+  state.micPromise=null;
   stopMeter();
   if(state.micStream)state.micStream.getTracks().forEach(function(t){t.stop();});
   state.micStream=null; state.micTrack=null;
@@ -780,7 +801,13 @@ function appendChatMessage(name,text,own){
   li.appendChild(document.createTextNode(text));
   var nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<60;
   log.appendChild(li);
-  while(log.children.length>50)log.removeChild(log.children[0]);
+  while(log.children.length>50){
+    var first=log.children[0];
+    // 過去ログ閲覧中に先頭を消すと表示位置が跳ぶので高さ分戻す
+    var removedHeight=first.offsetHeight+8; // liの上下margin 4pxずつ
+    log.removeChild(first);
+    if(!own&&!nearBottom)log.scrollTop=Math.max(0,log.scrollTop-removedHeight);
+  }
   if(own||nearBottom)log.scrollTop=log.scrollHeight;
 }
 function clearChatLog(){
@@ -1758,7 +1785,7 @@ document.addEventListener("keydown",function(e){
   $("mute").click();
 });
 // 全画面の出入りで枠サイズが変わるので、ズーム位置を枠内に収め直す
-["fullscreenchange","webkitfullscreenchange"].forEach(function(ev){
+["fullscreenchange","webkitfullscreenchange","mozfullscreenchange","MSFullscreenChange"].forEach(function(ev){
   document.addEventListener(ev,function(){
     setTimeout(function(){
       for(const p of state.peers.values())if(p.clampZoom)p.clampZoom();

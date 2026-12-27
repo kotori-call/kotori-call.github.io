@@ -184,6 +184,14 @@ final class CallViewModel: ObservableObject {
         message = "接続をキャンセルしています…"
     }
 
+    /// ルームコードを Rust側 RoomCode::parse と同じ形へ正規化する。
+    static func normalizeRoomCode(_ raw: String) -> String {
+        let halfWidth = raw.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? raw
+        return halfWidth
+            .filter { !$0.isWhitespace && $0 != "-" }
+            .uppercased()
+    }
+
     func join(createdRoom: Bool = false) {
         // 接続中・退出中・入室中の二重入室を止める（join/leave 直列化）。
         guard !isInRoom, !isConnecting, !isLeaving else { return }
@@ -195,7 +203,10 @@ final class CallViewModel: ObservableObject {
             return
         }
         let server = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        let code = roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        // Rust側 RoomCode::parse と同じ正規化（全角→半角、空白・
+        // ハイフン除去、大文字化）。手入力の空白区切りコードのまま
+        // 招待をコピーすると、友達が別部屋に入ってしまうため。
+        let code = Self.normalizeRoomCode(roomCode)
         guard server.hasPrefix("ws://") || server.hasPrefix("wss://")
             || server.hasPrefix("mqtt://") || server.hasPrefix("mqtts://")
         else {
@@ -205,6 +216,13 @@ final class CallViewModel: ObservableObject {
         }
         guard !code.isEmpty else {
             message = "ルームコードを入れるか、「部屋を作る」を押してね"
+            if createdRoom { restorePendingInvite() }
+            return
+        }
+        guard (4...32).contains(code.count),
+              code.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
+        else {
+            message = "⚠ ルームコードは4〜32文字の英数字で入れてね"
             if createdRoom { restorePendingInvite() }
             return
         }

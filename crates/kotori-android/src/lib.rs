@@ -71,6 +71,9 @@ struct Shared {
     sharing: bool,
     /// 再生待ちPCM（48kHzモノラル、ミックス済み）。
     audio: VecDeque<i16>,
+    /// 送信者ごとの音声末尾位置（バッファ先頭基準）。同じ人の
+    /// 連続フレームを重ねず、別人の同時刻分だけミックスするため。
+    audio_sender_ends: Vec<(String, usize)>,
     /// 最新の相手画面（RGBA）。pollVideoFrame で取り出したら消える。
     video: Option<(u32, u32, Vec<u8>)>,
     /// 最新フレームの寸法（video の中身と対で保持する）。
@@ -113,6 +116,7 @@ impl Shared {
             muted: false,
             sharing: false,
             audio: VecDeque::new(),
+            audio_sender_ends: Vec::new(),
             video: None,
             video_dims: (0, 0),
             chat_log: VecDeque::new(),
@@ -162,6 +166,7 @@ impl Shared {
         self.muted = false;
         self.sharing = false;
         self.audio.clear();
+        self.audio_sender_ends.clear();
         self.video = None;
         self.video_dims = (0, 0);
         self.chat_log.clear();
@@ -373,22 +378,51 @@ impl Shared {
     }
 
     /// 受信PCMを再生バッファへ入れる。複数人の声は重ねてミックスする。
-    fn push_audio(&mut self, pcm: &[i16]) {
-        // 直前のフレームとほぼ同じ位置に来た分は重ね合わせる（簡易ミックス）。
-        // バッファが大きく溜まっているときは素直に末尾へ足す。
-        if self.audio.len() >= pcm.len() && self.audio.len() <= pcm.len() * 2 {
-            let start = self.audio.len() - pcm.len();
-            for (i, &sample) in pcm.iter().enumerate() {
-                let mixed = self.audio[start + i] as i32 + sample as i32;
-                self.audio[start + i] = mixed.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            }
+    fn push_audio(&mut self, from: &str, pcm: &[i16]) {
+        // 送信者ごとに末尾位置を持ち、同じ人の連続フレームは連結、
+        // 別人の同時刻分だけ重ねる（自分の声同士の二重再生防止）。
+        if self.audio.len() > MAX_PLAYBACK_SAMPLES {
+            let excess = self.audio.len() - MAX_PLAYBACK_SAMPLES;
+            self.consume_audio(excess);
+        }
+        let start = self
+            .audio_sender_ends
+            .iter()
+            .find(|(id, _)| id == from)
+            .map(|(_, end)| *end)
+            .unwrap_or(0)
+            .min(self.audio.len());
+        let needed = start + pcm.len();
+        if needed > self.audio.len() {
+            self.audio.resize(needed, 0);
+        }
+        for (i, &sample) in pcm.iter().enumerate() {
+            let mixed = self.audio[start + i] as i32 + sample as i32;
+            self.audio[start + i] = mixed.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        }
+        if let Some(entry) = self.audio_sender_ends.iter_mut().find(|(id, _)| id == from) {
+            entry.1 = needed;
         } else {
-            self.audio.extend(pcm.iter().copied());
+            if self.audio_sender_ends.len() >= 32 {
+                let half = self.audio.len() / 2;
+                self.audio_sender_ends.retain(|(_, end)| *end > half);
+            }
+            self.audio_sender_ends.push((from.to_string(), needed));
         }
         if self.audio.len() > MAX_PLAYBACK_SAMPLES {
             let excess = self.audio.len() - MAX_PLAYBACK_SAMPLES;
-            self.audio.drain(..excess);
+            self.consume_audio(excess);
         }
+    }
+
+    /// 先頭から `count` サンプル消費済みにする（送信者位置もずらす）。
+    fn consume_audio(&mut self, count: usize) {
+        let count = count.min(self.audio.len());
+        self.audio.drain(..count);
+        for (_, end) in &mut self.audio_sender_ends {
+            *end = end.saturating_sub(count);
+        }
+        self.audio_sender_ends.retain(|(_, end)| *end > 0);
     }
 }
 
@@ -511,11 +545,11 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                     shared.speaking.retain(|id| id != &peer_id);
                 }
             }
-            CallEvent::RemoteAudio { pcm, .. } => {
+            CallEvent::RemoteAudio { from, pcm } => {
                 let Some(mut shared) = lock_shared_current(generation) else {
                     break;
                 };
-                shared.push_audio(&pcm);
+                shared.push_audio(&from, &pcm);
             }
             CallEvent::RemoteVideo { from, annexb } => {
                 let decoder = match decoders.entry(from.clone()) {
@@ -895,7 +929,9 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_pollAudioPcm(
     let pcm: Vec<i16> = {
         let mut shared = lock_shared();
         let take = shared.audio.len().min(MAX_POLL_SAMPLES);
-        shared.audio.drain(..take).collect()
+        let pcm: Vec<i16> = shared.audio.iter().take(take).copied().collect();
+        shared.consume_audio(take);
+        pcm
     };
     let Ok(array) = env.new_short_array(pcm.len() as jint) else {
         return std::ptr::null_mut();
@@ -983,16 +1019,19 @@ mod tests {
     #[test]
     fn audio_mixes_overlapping_frames_and_caps_buffer() {
         let mut shared = Shared::new();
-        shared.push_audio(&[1000; 960]);
-        shared.push_audio(&[2000; 960]); // 同じ位置に重なってミックスされる
+        shared.push_audio("a", &[1000; 960]);
+        shared.push_audio("b", &[2000; 960]); // 別送信者は同じ位置に重なる
         assert_eq!(shared.audio.len(), 960);
         assert_eq!(shared.audio[0], 3000);
+        shared.push_audio("a", &[500; 960]); // 同じ送信者は末尾へ連結
+        assert_eq!(shared.audio.len(), 1920);
+        assert_eq!(shared.audio[960], 500);
 
         // 溜まりすぎたら上限で頭打ちになる
         for _ in 0..100 {
-            shared.push_audio(&[0; 960]);
+            shared.push_audio("a", &[0; 960]);
             // 再生が追いつかない状況を模すため手動で少しだけ排出
-            shared.audio.drain(..480);
+            shared.consume_audio(480);
         }
         assert!(shared.audio.len() <= MAX_PLAYBACK_SAMPLES);
     }

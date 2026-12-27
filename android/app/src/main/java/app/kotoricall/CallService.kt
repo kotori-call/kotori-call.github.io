@@ -68,6 +68,9 @@ class CallService : Service() {
     private var pendingFrameBuffer: ByteArray? = null
     private var pendingFrameWidth = 0
     private var pendingFrameHeight = 0
+    // 共有の世代。停止で進め、停止前に取得し始めたフレームを
+    // 停止後に送らない（停止直後の画面が相手へ届く競合防止）。
+    @Volatile private var shareGeneration = 0
 
     /**
      * 静止画面の保持フレーム再送。MediaProjection は画面が変わらないと
@@ -465,6 +468,8 @@ class CallService : Service() {
      * Reader を差し替えた直後の旧寸法フレームでも壊れないため）。
      */
     private fun onFrameAvailable(reader: ImageReader) {
+        val generation = shareGeneration
+        if (!isSharing) return
         val image = try {
             reader.acquireLatestImage()
         } catch (e: IllegalStateException) {
@@ -513,6 +518,7 @@ class CallService : Service() {
                     }
                 }
             }
+            if (!isSharing || generation != shareGeneration) return
             if (now - lastRealFrameAtMs < MIN_FRAME_INTERVAL_MS) {
                 // 間引きで今は送らないが、最新フレームとして保持して
                 // 後で送る（変わって静止した画面の最終フレームを
@@ -541,6 +547,7 @@ class CallService : Service() {
             pendingFrameBuffer = null
             pendingFrameWidth = 0
             pendingFrameHeight = 0
+            if (!isSharing || generation != shareGeneration) return
             NativeBridge.sendScreenFrame(out, width, height)
             lastRealFrameAtMs = now
             lastSentAtMs = now
@@ -562,6 +569,12 @@ class CallService : Service() {
     private fun stopSharing() {
         val wasSharing = isSharing
         isSharing = false
+        shareGeneration++
+        // 後片付けより先にRust側へ停止を伝える（処理中のフレームが
+        // 停止後に送られる窓を閉じる）。
+        if (wasSharing) {
+            NativeBridge.setSharing(false)
+        }
         captureHandler?.removeCallbacks(keepaliveRunnable)
         captureHandler?.removeCallbacks(pendingFlushRunnable)
         lastFrameBuffer = null
@@ -591,9 +604,6 @@ class CallService : Service() {
         captureThread?.quitSafely()
         captureThread = null
         captureHandler = null
-        if (wasSharing) {
-            NativeBridge.setSharing(false)
-        }
     }
 
     private fun buildNotification(sharing: Boolean): Notification {

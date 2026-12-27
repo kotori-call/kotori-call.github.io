@@ -47,6 +47,8 @@ const TRANSPORT_CAPACITY: usize = 512;
 const MAX_TRACKED_PEERS: usize = 32;
 /// presence より先に届いた signal の保留上限。
 const MAX_PENDING_SIGNALS: usize = 64;
+/// 入室確定（claim 再確認）前に届いたチャットの保留上限。
+const MAX_PENDING_CHATS: usize = 32;
 const MAX_PENDING_PER_SENDER: usize = 16;
 /// MQTT 受信バッファ／1メッセージの上限（SDP は数十KB程度）。
 const MAX_MQTT_BUFFER: usize = 1024 * 1024;
@@ -602,6 +604,10 @@ async fn run_mqtt(
     let mut my_chat: Option<ChatPayload> = None;
     let mut peers: HashMap<PeerId, PeerEntry> = HashMap::new();
     let mut pending_signals: Vec<(PeerId, SignalPayload, Instant)> = Vec::new();
+    // claim 後・入室確定前に届いたチャット。確定直後に順番どおり発行する。
+    // （相手が自分の claim を見てすぐ送った挨拶が消えないように。
+    // claim 前の分は入室前の会話として従来どおり基準記録のみ。）
+    let mut pending_chats: Vec<(PeerId, String, String)> = Vec::new();
     let mut seen_packets = SeenPackets::default();
     let mut buf: Vec<u8> = Vec::new();
     let mut connacked = false;
@@ -732,6 +738,21 @@ async fn run_mqtt(
                 }
             }
             pending_signals = rest;
+            // 入室確定前に届いていたチャットを、既知の相手分だけ流す。
+            for (peer_id, display_name, text) in pending_chats.drain(..) {
+                if peers.contains_key(&peer_id)
+                    && !emit(
+                        &in_tx,
+                        ServerMessage::Chat {
+                            peer_id,
+                            display_name,
+                            text,
+                        },
+                    )
+                {
+                    break 'run;
+                }
+            }
         }
         // 入室後に遅れて上限超えが判明した場合も、続いたら後着が退出する。
         if joined {
@@ -919,10 +940,11 @@ async fn run_mqtt(
                                     }
                                 }
                                 // チャットは PeerJoined の後・入室確定後にだけ
-                                // 発行する（session 側の既知ピア判定を通すため。
-                                // 入室確定前の分は seq 基準記録のみで出さない）。
-                                if joined {
-                                    if let Some(text) = chat_text {
+                                // 発行する（session 側の既知ピア判定を通すため）。
+                                // claim 後・確定前の分は捨てずに保留し、確定
+                                // 直後に発行する（claim 前の分は基準記録のみ）。
+                                if let Some(text) = chat_text {
+                                    if joined {
                                         if !emit(&in_tx, ServerMessage::Chat {
                                             peer_id: peer.peer_id.clone(),
                                             display_name: peer.display_name.clone(),
@@ -930,6 +952,12 @@ async fn run_mqtt(
                                         }) {
                                             break 'run;
                                         }
+                                    } else if claimed && pending_chats.len() < MAX_PENDING_CHATS {
+                                        pending_chats.push((
+                                            peer.peer_id.clone(),
+                                            peer.display_name.clone(),
+                                            text,
+                                        ));
                                     }
                                 }
                             } else if parse_signal_topic(&base, &topic).is_some() {

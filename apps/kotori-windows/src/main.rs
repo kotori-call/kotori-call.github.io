@@ -1417,8 +1417,8 @@ fn spawn_call_thread(
                             Some(CallEvent::PeerSpeaking { peer_id, speaking }) => {
                                 let _ = event_tx.send(UiEvent::PeerSpeaking(peer_id, speaking));
                             }
-                            Some(CallEvent::RemoteAudio { pcm, .. }) => {
-                                audio::push_playback(&playback, &pcm);
+                            Some(CallEvent::RemoteAudio { from, pcm }) => {
+                                audio::push_playback(&playback, &from, &pcm);
                             }
                             Some(CallEvent::RemoteVideo { from, annexb }) => {
                                 // 送信者専用のデコーダで復号する。

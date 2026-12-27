@@ -90,6 +90,9 @@ class MainActivity : Activity() {
     private val reactionButtons = mutableListOf<Button>()
     /** 前回表示したチャットログの世代。-1 は未表示（初回tickで読み込む）。 */
     private var lastChatRevision: Long = -1L
+    // 自分が送った直後のチャット更新では最下部へスクロールする。
+    // ログ文字列（「（自分）:」）での判定は長い表示名や相手の文面で誤る。
+    private var chatScrollToBottomOnNextUpdate = false
     private lateinit var volumeLabel: TextView
     private lateinit var volumeSeekBar: SeekBar
     private lateinit var fullscreenButton: Button
@@ -321,7 +324,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.6"
+            text = "🐦 Kotori Call v1.0.0-beta.7"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -1233,7 +1236,8 @@ class MainActivity : Activity() {
         val child = chatScrollView.getChildAt(0)
         val nearBottom = child == null ||
             chatScrollView.scrollY + chatScrollView.height >= child.height - (60 * resources.displayMetrics.density)
-        val ownLatest = log.lines().lastOrNull()?.contains("（自分）:") == true
+        val ownLatest = chatScrollToBottomOnNextUpdate
+        chatScrollToBottomOnNextUpdate = false
         chatLogView.text = if (log.isEmpty()) "💬 チャットはまだないよ" else log
         if (nearBottom || ownLatest) {
             chatScrollView.post { chatScrollView.fullScroll(View.FOCUS_DOWN) }
@@ -1270,6 +1274,8 @@ class MainActivity : Activity() {
         }
         if (!sent) {
             toast("チャットを送れませんでした")
+        } else {
+            chatScrollToBottomOnNextUpdate = true
         }
         return sent
     }
