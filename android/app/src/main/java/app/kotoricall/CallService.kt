@@ -82,10 +82,12 @@ class CallService : Service() {
         override fun run() {
             val handler = captureHandler ?: return
             if (!isSharing) return
+            val generation = shareGeneration
             val frame = lastFrameBuffer
             if (frame != null && lastFrameWidth > 0 && lastFrameHeight > 0 &&
                 SystemClock.uptimeMillis() - lastSentAtMs >= KEEPALIVE_INTERVAL_MS
             ) {
+                if (generation != shareGeneration || !isSharing) return
                 NativeBridge.sendScreenFrame(frame, lastFrameWidth, lastFrameHeight)
                 // 実フレームの間引き時刻は更新しない（直後の実フレームを捨てない）
                 lastSentAtMs = SystemClock.uptimeMillis()
@@ -95,9 +97,11 @@ class CallService : Service() {
     }
 
     /** 間引きで保持した最新フレームを、間隔が空いたら送る。 */
+    // 投稿時点の世代を控え、停止後に実行されても保持フレームを復活させない
+    private var pendingFlushGeneration = -1
     private val pendingFlushRunnable = object : Runnable {
         override fun run() {
-            if (!isSharing) return
+            if (!isSharing || pendingFlushGeneration != shareGeneration) return
             val frame = pendingFrameBuffer ?: return
             val width = pendingFrameWidth
             val height = pendingFrameHeight
@@ -356,6 +360,10 @@ class CallService : Service() {
         pendingFrameBuffer = null
         pendingFrameWidth = 0
         pendingFrameHeight = 0
+        // 前回の保持フレームを新しい共有へ持ち越さない
+        lastFrameBuffer = null
+        lastFrameWidth = 0
+        lastFrameHeight = 0
         isSharing = true
         // 共有中の回転に追従する（解除は stopSharing）。
         val dm = getSystemService(DisplayManager::class.java)
@@ -537,6 +545,7 @@ class CallService : Service() {
                     handler.removeCallbacks(pendingFlushRunnable)
                     // Rust側の60fps間引きにも引っかからないよう少し余分に空ける
                     val delayMs = MIN_FRAME_INTERVAL_MS - (now - lastRealFrameAtMs) + 4L
+                    pendingFlushGeneration = generation
                     handler.postDelayed(pendingFlushRunnable, delayMs)
                 }
                 return

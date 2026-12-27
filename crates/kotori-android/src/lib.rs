@@ -274,7 +274,7 @@ impl Shared {
         // 制御文字（改行含む）を除去して相手側表示と揃える。
         let text: String = text
             .chars()
-            .filter(|c| !c.is_control())
+            .filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
             .collect::<String>()
             .trim()
             .chars()
@@ -286,7 +286,7 @@ impl Shared {
         }
         let name: String = display_name
             .chars()
-            .filter(|c| !c.is_control())
+            .filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
             .collect::<String>()
             .trim()
             .chars()

@@ -324,7 +324,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.7"
+            text = "🐦 Kotori Call v1.0.0-beta.8"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -1192,10 +1192,12 @@ class MainActivity : Activity() {
             resetRemoteZoom()
         }
         // 黒い共有エリアが出ているのに映像が無い時は必ず
-        // NO INPUT SIGNAL を出す（入室直後・未共有時も含む）。
+        // NO INPUT SIGNAL を出す（入室中・接続中のみ。未入室・退出後は出さない）。
         // 映像フレームが届いている間だけ隠す。
         noSignalView.visibility =
-            if (remoteBitmap == null || NativeBridge.noInputSignal()) {
+            if ((joined || joining) &&
+                (remoteBitmap == null || NativeBridge.noInputSignal())
+            ) {
                 View.VISIBLE
             } else {
                 View.GONE
@@ -1507,16 +1509,30 @@ class MainActivity : Activity() {
         toast("招待文をコピーしました")
     }
 
-    /** ルームコードの正規化: 小文字→大文字、ハイフンと空白を取り除く。 */
+    /** 全角英数字・全角スペース・全角ハイフンを半角へ寄せる。 */
+    private fun toHalfWidth(raw: String): String = raw.map { c ->
+        when (c) {
+            in 'Ａ'..'Ｚ' -> 'A' + (c - 'Ａ')
+            in 'ａ'..'ｚ' -> 'a' + (c - 'ａ')
+            in '０'..'９' -> '0' + (c - '０')
+            '　' -> ' '
+            '－' -> '-'
+            else -> c
+        }
+    }.joinToString("")
+
+    /** ルームコードの正規化: 全角→半角、小文字→大文字、ハイフンと空白を取り除く。 */
     private fun normalizeRoomCode(raw: String): String =
-        raw.filter { !it.isWhitespace() && it != '-' }.uppercase()
+        toHalfWidth(raw).filter { !it.isWhitespace() && it != '-' }.uppercase()
 
     /**
      * 招待文からルームコードを取り出す。
      * 数字を1つも含まない20文字コードや、小文字・ハイフン区切りの
      * コードでも読めるようにする（生成側の文字集合では数字なしもありうる）。
      */
-    private fun extractRoomCode(text: String): String? {
+    private fun extractRoomCode(rawText: String): String? {
+        // 全角で書かれた招待文も読めるよう先に半角化する
+        val text = toHalfWidth(rawText)
         val codePattern = Regex("[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*")
         // 「ルームコード: XXXX」のラベル付きを最優先する。
         val labeled = Regex("ルームコード\\s*[:：]?\\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)")
@@ -1581,12 +1597,24 @@ class MainActivity : Activity() {
     }
 
     private fun onJoinClicked() {
-        if (serverInput.text.toString().trim().isEmpty()) {
+        val server = serverInput.text.toString().trim()
+        if (server.isEmpty()) {
             toast("サーバーURLを入力してください")
             return
         }
-        if (roomInput.text.toString().trim().isEmpty()) {
+        if (!server.startsWith("ws://") && !server.startsWith("wss://") &&
+            !server.startsWith("mqtt://") && !server.startsWith("mqtts://")
+        ) {
+            toast("サーバーURLは招待文にある接続先をそのまま入れてね")
+            return
+        }
+        val code = normalizeRoomCode(roomInput.text.toString())
+        if (code.isEmpty()) {
             toast("ルームコードを入力してください")
+            return
+        }
+        if (code.length !in 4..32 || !code.all { it.isLetterOrDigit() && it.code < 128 }) {
+            toast("ルームコードは4〜32文字の英数字で入れてね")
             return
         }
         if (validatedDisplayName() == null) return

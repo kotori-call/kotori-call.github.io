@@ -22,7 +22,7 @@ cd "$REPO_ROOT"
 TARGET="aarch64-apple-ios"
 BUILD_DIR="$SCRIPT_DIR/build"
 ARCHIVE_PATH="$BUILD_DIR/KotoriCall.xcarchive"
-# 配布ファイル名にバージョンを入れる（例: kotori-call-v1.0.0-beta.7-ios.ipa）。
+# 配布ファイル名にバージョンを入れる（例: kotori-call-v1.0.0-beta.8-ios.ipa）。
 # バージョンは Cargo.toml の workspace version が正。
 KOTORI_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n 1)"
 if [ -z "$KOTORI_VERSION" ]; then

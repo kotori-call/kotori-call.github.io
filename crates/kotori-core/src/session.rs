@@ -68,6 +68,9 @@ pub struct CallSession {
     muted: bool,
     sharing: bool,
     offer_rule: OfferRule,
+    /// チャット受信レート制限（相手ごとの最終表示時刻）。
+    /// 細工した参加者の連投で UI が埋まらないようにする。
+    chat_last_at: BTreeMap<PeerId, std::time::Instant>,
 }
 
 impl CallSession {
@@ -323,15 +326,25 @@ impl CallSession {
                 {
                     return Vec::new();
                 }
+                // 同じ相手から400ms未満の連投は表示だけ落とす
+                let now = std::time::Instant::now();
+                if let Some(last) = self.chat_last_at.get(&peer_id) {
+                    if now.duration_since(*last) < std::time::Duration::from_millis(400) {
+                        return Vec::new();
+                    }
+                }
                 match (
                     validate_display_name(&display_name),
                     validate_chat_text(&text),
                 ) {
-                    (Ok(display_name), Some(text)) => vec![SessionAction::ChatReceived {
-                        peer_id,
-                        display_name,
-                        text,
-                    }],
+                    (Ok(display_name), Some(text)) => {
+                        self.chat_last_at.insert(peer_id.clone(), now);
+                        vec![SessionAction::ChatReceived {
+                            peer_id,
+                            display_name,
+                            text,
+                        }]
+                    }
                     _ => Vec::new(),
                 }
             }

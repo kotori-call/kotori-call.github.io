@@ -639,6 +639,8 @@ struct KotoriApp {
     ptt_held: bool,
     /// 全体音量（％、0〜150）。再生ゲインへ即反映する。
     volume_percent: u32,
+    /// スピーカー一時ミュート前の音量（Noneならミュート中ではない）。
+    volume_before_mute: Option<u32>,
     playback_gain: audio::PlaybackGain,
     /// 入室・退出などの一時通知（新しい順ではなく古い順、数秒で消える）。
     notices: Vec<(String, std::time::Instant)>,
@@ -757,6 +759,7 @@ impl Default for KotoriApp {
             muted: false,
             ptt_held: false,
             volume_percent: audio::PLAYBACK_GAIN_DEFAULT_PERCENT,
+            volume_before_mute: None,
             playback_gain: audio::new_playback_gain(),
             notices: Vec::new(),
             connected_peers: HashSet::new(),
@@ -925,7 +928,7 @@ fn mic_guidance(error: &str) -> String {
 /// 表示名を決める。空欄ならブラウザ版と同じ「テスト」で入室する。
 fn validate_display_name(raw: &str) -> Option<String> {
     // 制御文字（NUL・改行等）はプロトコル側と同じく除去する。
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = raw.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect();
     let name = cleaned.trim();
     if name.is_empty() {
         Some("テスト".to_string())
@@ -1460,6 +1463,7 @@ fn spawn_call_thread(
                                 let _ = event_tx.send(UiEvent::Chat { display_name, text });
                             }
                             Some(CallEvent::Disconnected(reason)) => {
+                                audio::clear_playback(&playback);
                                 handle = None;
                                 pending_chats.clear();
                                 audio_epoch = None;
@@ -1469,6 +1473,8 @@ fn spawn_call_thread(
                                 let _ = event_tx.send(UiEvent::Disconnected(reason));
                             }
                             Some(CallEvent::Joined { peers, .. }) => {
+                                // 前の部屋の声を持ち越さない
+                                audio::clear_playback(&playback);
                                 // 再入室では peer_id が変わるのでデコーダも作り直す
                                 decoders.clear();
                                 // 自動再接続で再入室したとき参加者一覧を更新する
@@ -1479,6 +1485,7 @@ fn spawn_call_thread(
                                 pending_chats.clear();
                                 // イベントが尽きたら UI を入室中のまま固まらせない
                                 if handle.take().is_some() {
+                                    audio::clear_playback(&playback);
                                     audio_epoch = None;
                                     screen_epoch = None;
                                     sharing_state = None;
@@ -2090,14 +2097,15 @@ impl KotoriApp {
         if let Some(error) = &status.input_error {
             self.mic_ok = false;
             self.mic_status = Some(mic_guidance(error));
-        } else {
+        } else if let Some(name) = &status.input_name {
             self.mic_ok = true;
-            self.mic_status = Some(format!(
-                "🎙 マイクOK（{}）。話すと下のメーターが動くよ",
-                status.input_name.as_deref().unwrap_or("マイク")
-            ));
+            self.mic_status = Some(format!("🎙 マイクOK（{name}）。話すと下のメーターが動くよ"));
+        } else {
+            // まだ確定していない（ドライバ待ち等）。OKと誤表示しない
+            self.mic_ok = false;
+            self.mic_status = Some("🎙 マイクを確認中…".into());
         }
-        self.speaker_ok = status.output_error.is_none();
+        self.speaker_ok = status.output_error.is_none() && status.output_name.is_some();
         if let Some(error) = &status.output_error {
             let note = format!("⚠ スピーカーが使えません: {error}");
             self.mic_status = Some(match self.mic_status.take() {
@@ -2650,6 +2658,22 @@ impl eframe::App for KotoriApp {
                 }
                 if ui.small_button("100%に戻す").clicked() {
                     self.volume_percent = audio::PLAYBACK_GAIN_DEFAULT_PERCENT;
+                    self.volume_before_mute = None;
+                    audio::set_playback_gain_percent(&self.playback_gain, self.volume_percent);
+                }
+                // スピーカー一時ミュート（前回音量を保持して0%⇔復帰）
+                let mute_label = if self.volume_before_mute.is_some() {
+                    "🔊 スピーカー解除"
+                } else {
+                    "🔇 スピーカーを一時ミュート"
+                };
+                if ui.small_button(mute_label).clicked() {
+                    if let Some(prev) = self.volume_before_mute.take() {
+                        self.volume_percent = prev;
+                    } else {
+                        self.volume_before_mute = Some(self.volume_percent);
+                        self.volume_percent = 0;
+                    }
                     audio::set_playback_gain_percent(&self.playback_gain, self.volume_percent);
                 }
             });

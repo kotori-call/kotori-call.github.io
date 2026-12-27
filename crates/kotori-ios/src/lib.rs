@@ -56,7 +56,7 @@ struct ChatMessage {
 /// チャット本文の整形: 制御文字を除去し、前後空白を落として200文字まで。
 fn sanitize_chat_text(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         .collect::<String>()
         .trim()
         .chars()
@@ -170,7 +170,7 @@ impl Shared {
         }
         let name: String = display_name
             .chars()
-            .filter(|c| !c.is_control())
+            .filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
             .collect::<String>()
             .trim()
             .chars()
@@ -794,13 +794,29 @@ pub unsafe extern "C" fn kotori_send_chat(text: *const c_char) -> bool {
     if text.is_empty() {
         return false;
     }
-    let self_name = lock_shared().self_name.clone();
+    // 世代と自分の表示名を控えてから送る（Android版と統一）。
+    // 未入室なら送らず、送信中に退出・再入室したら新しい部屋へ混ぜない。
+    let (generation, self_name) = {
+        let shared = lock_shared();
+        if !shared.joined {
+            return false;
+        }
+        let name = if shared.self_name.is_empty() {
+            "テスト".to_string()
+        } else {
+            shared.self_name.clone()
+        };
+        (shared.generation, name)
+    };
     let sent = match lock_call().as_ref() {
         Some(state) => state.handle.send_chat(&text),
         None => false,
     };
     if sent {
-        lock_shared().push_chat(&self_name, &text, true);
+        let mut shared = lock_shared();
+        if shared.generation == generation && shared.joined {
+            shared.push_chat(&self_name, &text, true);
+        }
     }
     sent
 }
@@ -954,7 +970,7 @@ pub unsafe extern "C" fn kotori_poll_video_frame(
     out_len: *mut usize,
 ) -> *mut u8 {
     let frame = lock_shared().video.take();
-    let Some((width, height, mut rgba)) = frame else {
+    let Some((width, height, rgba)) = frame else {
         unsafe {
             if !out_width.is_null() {
                 *out_width = 0;

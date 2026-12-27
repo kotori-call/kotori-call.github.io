@@ -90,6 +90,12 @@ impl PlaybackMixer {
         self.sender_ends.retain(|(_, end)| *end > 0);
     }
 
+    /// 退出・切断・再入室で前の部屋の声を持ち越さない。
+    pub fn clear(&mut self) {
+        self.samples.clear();
+        self.sender_ends.clear();
+    }
+
     pub fn push(&mut self, from: &str, pcm: &[i16]) {
         // 溜まりすぎたら古い分を捨てて遅延を抑える（最大約0.5秒）
         if self.samples.len() > 24_000 {
@@ -113,10 +119,14 @@ impl PlaybackMixer {
         if let Some(entry) = self.sender_ends.iter_mut().find(|(id, _)| id == from) {
             entry.1 = needed;
         } else {
-            // 送信者IDが増え続けても際限なく溜めない
+            // 送信者IDが増え続けても際限なく溜めない。
+            // 全員分が後半にあっても古い順に落として上限を守る。
             if self.sender_ends.len() >= 32 {
                 self.sender_ends
                     .retain(|(_, end)| *end > self.samples.len() / 2);
+                while self.sender_ends.len() >= 32 {
+                    self.sender_ends.remove(0);
+                }
             }
             self.sender_ends.push((from.to_string(), needed));
         }
@@ -165,6 +175,13 @@ pub fn apply_gain(sample: i16, percent: u32) -> i16 {
 pub fn push_playback(buffer: &PlaybackBuffer, from: &str, pcm: &[i16]) {
     if let Ok(mut buf) = buffer.lock() {
         buf.push(from, pcm);
+    }
+}
+
+/// 再生バッファを空にする（退出・切断・再入室時）。
+pub fn clear_playback(buffer: &PlaybackBuffer) {
+    if let Ok(mut buf) = buffer.lock() {
+        buf.clear();
     }
 }
 

@@ -685,8 +685,16 @@ fn percent_decode(raw: &str) -> String {
 /// 取り、空・[`MAX_CHAT_TEXT_CHARS`] 文字超えは `None`。
 /// 改行を残すとチャットログの行を偽装できてしまうため除去する。
 /// 絵文字（ZWJ・異体字セレクタ含む）は制御文字ではないので残る。
+/// 表示順偽装に使える双方向制御文字（Web版と統一して除去する）。
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 pub fn validate_chat_text(text: &str) -> Option<String> {
-    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = text
+        .chars()
+        .filter(|c| !c.is_control() && !is_bidi_control(*c))
+        .collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() || trimmed.chars().count() > MAX_CHAT_TEXT_CHARS {
         return None;
@@ -698,7 +706,10 @@ pub fn validate_chat_text(text: &str) -> Option<String> {
 /// 制御文字（NUL・改行等）は除去する。貼り付けで混入すると
 /// 参加者表示が空白化したり、改行で参加者行を偽装できてしまうため。
 pub fn validate_display_name(raw: &str) -> Result<String, ProtocolError> {
-    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !is_bidi_control(*c))
+        .collect();
     let name = cleaned.trim();
     if name.is_empty() || name.chars().count() > 32 {
         return Err(ProtocolError::InvalidDisplayName);
@@ -956,6 +967,9 @@ mod tests {
             Some("あお偽の行")
         );
         // 空・空白のみ・制御文字のみは不可
+        // 双方向制御文字（表示順偽装）は除去する
+        assert_eq!(validate_chat_text("あ\u{202e}お").as_deref(), Some("あお"));
+        assert_eq!(validate_display_name("テ\u{2066}スト").unwrap(), "テスト");
         assert_eq!(validate_chat_text(""), None);
         assert_eq!(validate_chat_text("   "), None);
         assert_eq!(validate_chat_text("\0\n"), None);

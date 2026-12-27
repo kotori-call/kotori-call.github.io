@@ -295,6 +295,17 @@ final class CallViewModel: ObservableObject {
                     self.startAudioAndTimers()
                 } else {
                     self.statusText = NativeBridge.statusText
+                    // 入力ミスか回線か分かるよう具体的に案内する。
+                    // LAN/Tailscale 接続先ならローカルネットワーク権限も疑う。
+                    if server.contains("192.168.") || server.contains("10.")
+                        || server.contains("172.") || server.contains("100.")
+                        || server.contains("localhost") || server.contains(".local")
+                    {
+                        self.message =
+                            "⚠ 接続できませんでした。招待文と回線を確認してね。iPhone/iPadの設定 > Kotori Call > ローカルネットワークが許可されているかも見てね"
+                    } else {
+                        self.message = "⚠ 接続できませんでした。招待文と回線を確認してね"
+                    }
                     if createdRoom { self.restorePendingInvite() }
                 }
             }
@@ -352,7 +363,10 @@ final class CallViewModel: ObservableObject {
         // （既定は公開ブローカー）で補完する。
         let serverRange = text.range(
             of: "(?:wss?|mqtts?)://[^\\s、。]+", options: .regularExpression)
-        let server = serverRange.map { String(text[$0]) }
+        let server = serverRange.map {
+            String(text[$0]).trimmingCharacters(
+                in: CharacterSet(charactersIn: "。、,.）)】」\"'" ))
+        }
         let rest = server.map { text.replacingOccurrences(of: $0, with: " ") } ?? text
         let words = rest.components(separatedBy: CharacterSet.alphanumerics.inverted)
         // コードの探し方（優先順）:

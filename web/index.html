@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.7 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.8 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -70,7 +70,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.7</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.8</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -110,6 +110,7 @@
     <ul id="peers"></ul>
     <h2>チャット</h2>
     <ul id="chatLog" aria-live="polite"></ul>
+    <button type="button" id="chatNewBtn" class="hidden">↓ 新着メッセージ</button>
     <div class="reactionRow">
       <button type="button" class="reaction" data-reaction="👍" aria-label="👍を送る">👍</button>
       <button type="button" class="reaction" data-reaction="❤️" aria-label="❤️を送る">❤️</button>
@@ -450,7 +451,9 @@ class MqttSignaling{
     if(joinedAt>Date.now()+300000)joinedAt=Date.now();
     const known=this.peers.get(peerId);
     if(!known&&this.peers.size>=32)return;
-    const peer={peer_id:peerId,display_name:name,muted:!!p.peer.muted,sharing:!!p.peer.sharing};
+    // 表示名は初回 presence で確定させる（途中で変えて別人になりすませない）
+    const fixedName=known?known.info.display_name:name;
+    const peer={peer_id:peerId,display_name:fixedName,muted:!!p.peer.muted,sharing:!!p.peer.sharing};
     this.peers.set(peerId,{info:peer,lastSeen:Date.now(),joinedAtMs:known?known.joinedAtMs:joinedAt});
     // チャット受信: peer ごとに seq で重複を弾く。初回 presence は
     // 基準 seq の記録だけで表示しない（入室前から retained に残って
@@ -464,9 +467,16 @@ class MqttSignaling{
       if(!chat.text){
         // 不正な本文は表示しない
       }else if(this.joined){
-        if(this.h.onChat)this.h.onChat(peerId,name,chat.text);
+        // 受信レート制限: 同じ相手から400ms未満の連投は表示だけ落とす
+        // （seq は進めているので重複排除は壊れない）
+        const nowMs=Date.now();
+        if(!this.chatLastAt)this.chatLastAt=new Map();
+        if(nowMs-(this.chatLastAt.get(peerId)||0)>=400){
+          this.chatLastAt.set(peerId,nowMs);
+          if(this.h.onChat)this.h.onChat(peerId,fixedName,chat.text);
+        }
       }else if(this.pendingChats.length<50){
-        this.pendingChats.push({peerId:peerId,name:name,text:chat.text});
+        this.pendingChats.push({peerId:peerId,name:fixedName,text:chat.text});
       }
     }
     if(this.joined){
@@ -804,20 +814,27 @@ function appendChatMessage(name,text,own){
   while(log.children.length>50){
     var first=log.children[0];
     // 過去ログ閲覧中に先頭を消すと表示位置が跳ぶので高さ分戻す
-    var removedHeight=first.offsetHeight+8; // liの上下margin 4pxずつ
+    var removedHeight=first.offsetHeight+4; // liのmarginは相殺され実効4px
     log.removeChild(first);
     if(!own&&!nearBottom)log.scrollTop=Math.max(0,log.scrollTop-removedHeight);
   }
-  if(own||nearBottom)log.scrollTop=log.scrollHeight;
+  if(own||nearBottom){log.scrollTop=log.scrollHeight;hideChatNewBtn();}
+  else showChatNewBtn(); // 過去ログ閲覧中の新着を知らせる
 }
+function showChatNewBtn(){var b=$("chatNewBtn");if(b)b.classList.remove("hidden");}
+function hideChatNewBtn(){var b=$("chatNewBtn");if(b)b.classList.add("hidden");}
 function clearChatLog(){
   var log=$("chatLog");
   if(log)log.innerHTML="";
+  hideChatNewBtn();
   var input=$("chatInput");
   if(input)input.value="";
 }
 // チャット送信（本文・リアクション共通）。送れたら true。
+var lastChatSentAt=0;
 function sendChatText(text){
+  // リアクション連打等で presence publish を連発しない（300ms間引き）
+  if(Date.now()-lastChatSentAt<300)return false;
   var cleaned=sanitizeChatText(text);
   if(!cleaned){
     if(text&&text.trim())notice("チャットは200文字までだよ。短くして送ってね");
@@ -834,6 +851,7 @@ function sendChatText(text){
   // 再接続で sig が作り直されても seq が戻らないよう控える
   state.chatSeq=state.sig.chatSeq;
   state.chatText=state.sig.chatText;
+  lastChatSentAt=Date.now();
   appendChatMessage(state.name+"（自分）",cleaned,true);
   return true;
 }
@@ -1374,6 +1392,8 @@ function validServerUrl(server){
 function backToLobby(msg){
   // 満員・拒否・接続失敗で部屋画面に取り残さずロビーへ戻す
   state.connectGen++; // 古い sig の遅延イベント・再接続タイマーを無効化
+  state.enterGen=(state.enterGen||0)+1; // 遅れて届くマイク取得を無効化
+  state.leaving=true; // 再入室時に enter が戻す
   clearTimeout(state.reconnectTimer);
   clearPeers();
   state.joined=false; state.sig=null; state.fatalJoinError=null;
@@ -1607,7 +1627,9 @@ $("copyLink").onclick=()=>{
 };
 $("mute").onclick=async()=>{
   if(!state.micTrack){
+    var muteGen=state.enterGen||0;
     await ensureMic();
+    if(muteGen!==(state.enterGen||0)||state.leaving)return; // 退出・再入室を跨いだら触らない
     if(state.micTrack){
       // マイクが取れたらミュートへ反転させず、話せる状態にする
       state.muted=false;
@@ -1815,6 +1837,23 @@ if(inviteCode){
 <script>
 // 対応状況を先に知らせる（ボタン自体は常に押せる）
 (function(){
+  // アプリ内ブラウザ（LINE/Instagram等）はマイク許可が通らないことがある
+  var ua=navigator.userAgent||"";
+  if(/Line\/|Instagram|FBAN|FBAV|Twitter|MicroMessenger/i.test(ua)){
+    var warn=document.getElementById("notice");
+    if(warn)warn.textContent="アプリ内ブラウザだとマイクが使えないことがあるよ。右上のメニューからSafariやChromeで開き直してね。";
+  }
+  var newBtn=document.getElementById("chatNewBtn");
+  if(newBtn)newBtn.onclick=function(){
+    var log=document.getElementById("chatLog");
+    if(log)log.scrollTop=log.scrollHeight;
+    newBtn.classList.add("hidden");
+  };
+  var logEl=document.getElementById("chatLog");
+  if(logEl)logEl.addEventListener("scroll",function(){
+    if(logEl.scrollHeight-logEl.scrollTop-logEl.clientHeight<60&&newBtn)
+      newBtn.classList.add("hidden");
+  });
   var missing=[];
   if(!window.WebSocket)missing.push("接続（WebSocket）");
   if(!(window.RTCPeerConnection||window.webkitRTCPeerConnection))missing.push("通話（WebRTC）");
