@@ -74,7 +74,7 @@ struct ContentView: View {
 
     private var header: some View {
         VStack(spacing: 4) {
-            Text("🐦 Kotori Call v1.0.0-beta.4")
+            Text("🐦 Kotori Call v1.0.0-beta.5")
                 .font(.largeTitle.bold())
             Text("友達と話すための、小さな通話アプリ")
                 .font(.subheadline)
@@ -159,13 +159,14 @@ struct ContentView: View {
                             .foregroundColor(.white)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 10)
-                            .background(Color.white.opacity(0.25))
+                            .background(Color.black.opacity(0.65))
                             .cornerRadius(12)
                     }
                 }
                 Spacer()
             }
             .padding()
+            .zIndex(10)
         }
         // 退出・切断したら全画面も閉じる（映す相手がいなくなるため）。
         .onChange(of: model.isInRoom) { inRoom in

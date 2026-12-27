@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.4 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.5 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -49,6 +49,9 @@
   button.fullscreenBtn{min-height:40px;padding:8px 14px;font-size:14px;flex:none}
   .videoFrame:fullscreen{width:100%;height:100%;border-radius:0}
   .videoFrame:-webkit-full-screen{width:100%;height:100%;border-radius:0}
+  button.fsExitBtn{display:none;position:absolute;top:12px;right:12px;z-index:10;min-height:48px;padding:12px 20px;font-size:16px;font-weight:700;background:rgba(40,40,40,.85);color:#FAF6EE}
+  .videoFrame:fullscreen button.fsExitBtn{display:block}
+  .videoFrame:-webkit-full-screen button.fsExitBtn{display:block}
   ul#chatLog{list-style:none;padding:8px;margin:8px 0;border:1px solid var(--line);border-radius:10px;background:#fff;max-height:240px;overflow-y:auto}
   ul#chatLog li{padding:4px 8px;margin:4px 0;border-radius:8px;word-break:break-word;white-space:pre-wrap}
   ul#chatLog li.own{background:#EFE8D8;text-align:right}
@@ -63,7 +66,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.4</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.5</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -1188,7 +1191,19 @@ async function createPeerInternal(info){
   fsBtn.textContent="⛶ 全画面";
   fsBtn.onclick=function(){requestPeerFullscreen(peer);};
   capRow.appendChild(cap); capRow.appendChild(fsBtn);
+  const fsExitBtn=document.createElement("button");
+  fsExitBtn.type="button"; fsExitBtn.className="fsExitBtn";
+  fsExitBtn.textContent="✕ 全画面を閉じる";
+  fsExitBtn.onclick=function(){
+    var exit=document.exitFullscreen||document.webkitExitFullscreen
+      ||document.mozCancelFullScreen||document.msExitFullscreen;
+    if(exit){try{exit.call(document);}catch(e){}}
+    if(peer.videoEl&&peer.videoEl.webkitExitFullscreen){
+      try{peer.videoEl.webkitExitFullscreen();}catch(e){}
+    }
+  };
   peer.frame.appendChild(peer.videoEl);peer.frame.appendChild(peer.noSignal);
+  peer.frame.appendChild(fsExitBtn);
   peer.figure.appendChild(peer.frame);peer.figure.appendChild(capRow);
   const zoom=attachZoom(peer.frame,peer.videoEl,()=>!!(peer.info.sharing&&peer.lastFrameAt>0));
   peer.resetZoom=zoom.reset; peer.clampZoom=zoom.clamp;

@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-/// 疎通確認用バージョン文字列（例: "kotori-core 1.0.0-beta.4"）。
+/// 疎通確認用バージョン文字列（例: "kotori-core 1.0.0-beta.5"）。
 /// 返った文字列は kotori_free_string で解放すること。
 char *kotori_version(void);
 

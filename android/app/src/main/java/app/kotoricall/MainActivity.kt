@@ -321,7 +321,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.4"
+            text = "🐦 Kotori Call v1.0.0-beta.5"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -605,7 +605,7 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(250, 246, 238))
             gravity = Gravity.CENTER
             setBackgroundColor(Color.rgb(17, 17, 17))
-            visibility = View.GONE
+            visibility = View.VISIBLE
             // NO INPUT SIGNAL表示中も枠のズーム操作（特にリセット）を塞がない。
             // この表示自体はズーム対象外で、常に枠いっぱいに重なる。
             isClickable = false
@@ -975,6 +975,11 @@ class MainActivity : Activity() {
         overlay.addView(remoteFrame)
         val closeButton = Button(this).apply {
             text = "✕ 全画面を閉じる"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            setBackgroundColor(Color.argb(200, 40, 40, 40))
+            setPadding(36, 20, 36, 20)
+            elevation = 24f
             setOnClickListener { exitFullscreen() }
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -983,6 +988,7 @@ class MainActivity : Activity() {
             ).apply { setMargins(24, 24, 24, 24) }
         }
         overlay.addView(closeButton)
+        closeButton.bringToFront()
         (window.decorView as ViewGroup).addView(
             overlay,
             ViewGroup.LayoutParams(
@@ -1180,10 +1186,15 @@ class MainActivity : Activity() {
             remoteBitmap = null
             resetRemoteZoom()
         }
-        // NO INPUT SIGNAL の要否は Rust 側判定（共有中・静止画面では
-        // 出さず、未共有時も出さない。共有停止後だけ出す）。
+        // 黒い共有エリアが出ているのに映像が無い時は必ず
+        // NO INPUT SIGNAL を出す（入室直後・未共有時も含む）。
+        // 映像フレームが届いている間だけ隠す。
         noSignalView.visibility =
-            if (joined && NativeBridge.noInputSignal()) View.VISIBLE else View.GONE
+            if (remoteBitmap == null || NativeBridge.noInputSignal()) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
         val frame = NativeBridge.pollVideoFrame() ?: return
         // 先頭8バイトが幅・高さ（各4バイトBE）。寸法と本体を1回で
         // 受け取るので、共有停止・持ち主交代と競合して寸法だけずれない。

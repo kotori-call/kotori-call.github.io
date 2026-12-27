@@ -2341,11 +2341,11 @@ impl eframe::App for KotoriApp {
                                 );
                             }
                             let button_rect = egui::Rect::from_min_size(
-                                egui::pos2(avail.max.x - 196.0, avail.min.y + 8.0),
-                                egui::vec2(188.0, 36.0),
+                                egui::pos2(avail.max.x - 228.0, avail.min.y + 12.0),
+                                egui::vec2(216.0, 48.0),
                             );
                             if ui
-                                .put(button_rect, egui::Button::new("✕ 全画面を戻す (Esc)"))
+                                .put(button_rect, egui::Button::new("✕ 全画面を閉じる (Esc)"))
                                 .clicked()
                             {
                                 exit = true;
