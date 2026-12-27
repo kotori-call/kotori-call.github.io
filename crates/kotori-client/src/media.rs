@@ -198,7 +198,10 @@ impl H264Encoder {
     /// スキップされたフレームは空Vecを返す。
     pub fn encode_bgra(&mut self, bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
         let (dw, dh) = scaled_dimensions(width, height, self.profile);
-        if dw == 0 || dh == 0 || bgra.len() < (width * height * 4) as usize {
+        let needed = (width as u64)
+            .checked_mul(height as u64)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if dw == 0 || dh == 0 || needed.map_or(true, |n| (bgra.len() as u64) < n) {
             return Err("フレームサイズが不正です".into());
         }
         let scaled = scale_bgra(bgra, width, height, dw, dh);
@@ -235,13 +238,26 @@ impl H264Decoder {
         use openh264::formats::YUVSource;
         let decoded = self.inner.decode(annexb).ok()??;
         let (w, h) = decoded.dimensions();
-        if w == 0 || h == 0 {
-            return None;
-        }
-        let mut rgba = vec![0u8; w * h * 4];
+        let rgba_len = rgba_len(w, h)?;
+        let mut rgba = vec![0u8; rgba_len];
         decoded.write_rgba8(&mut rgba);
         Some((w as u32, h as u32, rgba))
     }
+}
+
+/// 受信フレームとして受け付ける最大画素数（4K相当）。
+/// 正規の送信プロファイルは最大1920x1080だが、ブラウザ等の
+/// 多少大きい画面も受けられるよう余裕を持たせる。壊れた／悪意ある
+/// SPS が宣言する巨大寸法で RGBA バッファを際限なく確保しないため。
+const MAX_DECODE_PIXELS: usize = 3840 * 2160;
+
+/// 寸法が受け付け範囲内なら RGBA バイト数を返す。
+fn rgba_len(w: usize, h: usize) -> Option<usize> {
+    let pixels = w.checked_mul(h)?;
+    if pixels == 0 || pixels > MAX_DECODE_PIXELS {
+        return None;
+    }
+    pixels.checked_mul(4)
 }
 
 /// RTP の H.264 ペイロード（単一NAL / STAP-A / FU-A）を Annex B へ組み直す。
@@ -481,6 +497,16 @@ mod tests {
         let (dw, dh, rgba) = decoded.expect("decoded frame");
         assert_eq!((dw, dh), (320, 240));
         assert_eq!(rgba.len(), (320 * 240 * 4) as usize);
+    }
+
+    #[test]
+    fn rgba_len_caps_decoded_dimensions() {
+        assert_eq!(rgba_len(1920, 1080), Some(1920 * 1080 * 4));
+        assert_eq!(rgba_len(3840, 2160), Some(3840 * 2160 * 4));
+        assert_eq!(rgba_len(3841, 2160), None);
+        assert_eq!(rgba_len(16384, 16384), None);
+        assert_eq!(rgba_len(0, 1080), None);
+        assert_eq!(rgba_len(usize::MAX, 2), None);
     }
 
     #[test]

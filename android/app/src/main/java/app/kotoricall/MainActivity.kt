@@ -324,7 +324,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.8"
+            text = "🐦 Kotori Call v1.0.0-beta.9"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -365,6 +365,13 @@ class MainActivity : Activity() {
         root.addView(pasteInviteButton)
         root.addView(serverInput)
         root.addView(roomInput)
+        // 表示名欄は薄い「テスト」がプレースホルダ。何の欄か分かるよう
+        // ラベルを付け、空欄で入ると「テスト」になることも明示する。
+        root.addView(TextView(this).apply {
+            text = "表示名（空欄なら「テスト」）"
+            textSize = 13f
+            setTextColor(muted)
+        })
         root.addView(nameInput)
 
         createButton = Button(this).apply {
@@ -610,7 +617,9 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(250, 246, 238))
             gravity = Gravity.CENTER
             setBackgroundColor(Color.rgb(17, 17, 17))
-            visibility = View.VISIBLE
+            // 初期表示は出さない。出す条件は refreshUi が Rust 判定で決める
+            // （誰も共有していない間は出さない）。
+            visibility = View.GONE
             // NO INPUT SIGNAL表示中も枠のズーム操作（特にリセット）を塞がない。
             // この表示自体はズーム対象外で、常に枠いっぱいに重なる。
             isClickable = false
@@ -775,11 +784,21 @@ class MainActivity : Activity() {
             gestureDetector.onTouchEvent(event)
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    // 枠の上では親ScrollViewにスクロールを横取りさせない
-                    view.parent?.requestDisallowInterceptTouchEvent(true)
+                    // 拡大中だけ親ScrollViewのスクロールを止めてパンに使う。
+                    // 等倍のときまで止めると、相手画面の枠（画面幅いっぱい）
+                    // から始めた指ではページをスクロールできなくなる
+                    // （iOS版が等倍ドラッグを無効にしているのと同じ理由）。
+                    if (remoteScale > REMOTE_MIN_SCALE) {
+                        view.parent?.requestDisallowInterceptTouchEvent(true)
+                    }
                     remoteDragPointerId = event.getPointerId(0)
                     remoteDragLastX = event.x
                     remoteDragLastY = event.y
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    // 2本目の指が下りたらピンチなので、等倍からでも
+                    // 親ScrollViewに横取りさせない。
+                    view.parent?.requestDisallowInterceptTouchEvent(true)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     // ピンチ中はドラッグ扱いしない（焦点補正に任せる）
@@ -1191,13 +1210,13 @@ class MainActivity : Activity() {
             remoteBitmap = null
             resetRemoteZoom()
         }
-        // 黒い共有エリアが出ているのに映像が無い時は必ず
-        // NO INPUT SIGNAL を出す（入室中・接続中のみ。未入室・退出後は出さない）。
-        // 映像フレームが届いている間だけ隠す。
+        // NO INPUT SIGNAL は Rust 判定どおりに出す:
+        // 「共有中だがまだ映像なし」「共有中だがフレーム途絶」
+        // 「共有が止まった後」だけ。誰も共有していない間や
+        // 接続中・未入室では出さない（iOS/Web/Windows と統一）。
+        // 以前は入室中ずっと（未共有でも）出ていた。
         noSignalView.visibility =
-            if ((joined || joining) &&
-                (remoteBitmap == null || NativeBridge.noInputSignal())
-            ) {
+            if (joined && NativeBridge.noInputSignal()) {
                 View.VISIBLE
             } else {
                 View.GONE
@@ -1225,7 +1244,14 @@ class MainActivity : Activity() {
         // ARGB_8888 のメモリ配置は R,G,B,A なので RGBA をそのまま流し込める
         bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frame, 8, frame.size - 8))
         remoteView.invalidate()
-        noSignalView.visibility = View.GONE
+        // 取り出したフレームが古い（UI停止中に溜まった）場合は
+        // Rust 判定が途絶扱いになっているので、無条件には隠さない。
+        noSignalView.visibility =
+            if (joined && NativeBridge.noInputSignal()) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
     }
 
     /** チャットログを Rust 側の世代変化に追従させる（再生成直後も読み込む）。 */
@@ -1451,8 +1477,20 @@ class MainActivity : Activity() {
      * 表示名を確定する。空欄は「テスト」、32文字超は null（エラー表示済み）。
      * 招待情報を上書きする前に呼ぶこと（失敗で前の招待を消さないため）。
      */
+    /** 表示名入力から制御文字・双方向制御文字を除いたもの（空欄は空のまま）。 */
+    private fun cleanedDisplayNameInput(): String =
+        nameInput.text.toString().filter { c ->
+            c.code >= 0x20 && c.code !in 0x7F..0x9F &&
+                c != '\u200E' && c != '\u200F' &&
+                c !in '\u202A'..'\u202E' && c !in '\u2066'..'\u2069'
+        }.trim()
+
     private fun validatedDisplayName(): String? {
-        val name = nameInput.text.toString().trim().ifEmpty { "テスト" }
+        // 制御文字・双方向制御文字は Rust 側（validate_display_name）でも
+        // 除去されるが、自分の画面の参加者表示は入力そのまま出るため
+        // ここでも除去して揃える。除去後に空なら「テスト」になる
+        // （制御文字だけの名前で入室が無言で失敗するのを防ぐ）。
+        val name = cleanedDisplayNameInput().ifEmpty { "テスト" }
         if (name.codePointCount(0, name.length) > 32) {
             showLocalMessage(
                 MSG_NAME,
@@ -1509,14 +1547,16 @@ class MainActivity : Activity() {
         toast("招待文をコピーしました")
     }
 
-    /** 全角英数字・全角スペース・全角ハイフンを半角へ寄せる。 */
+    /**
+     * 全角ASCII（英数字と ：／．等の記号）と全角スペースを半角へ寄せる。
+     * 招待文が全角で書かれているとサーバーURL（mqtts：／／…）を
+     * 読み取れず、コードだけ拾って既定サーバーの別部屋に入ってしまうため、
+     * 記号も含めて変換する。日本語（かな・漢字）はそのまま残る。
+     */
     private fun toHalfWidth(raw: String): String = raw.map { c ->
-        when (c) {
-            in 'Ａ'..'Ｚ' -> 'A' + (c - 'Ａ')
-            in 'ａ'..'ｚ' -> 'a' + (c - 'ａ')
-            in '０'..'９' -> '0' + (c - '０')
-            '　' -> ' '
-            '－' -> '-'
+        when {
+            c in '！'..'～' -> (c.code - 0xFEE0).toChar()
+            c == '　' -> ' '
             else -> c
         }
     }.joinToString("")
@@ -1570,7 +1610,13 @@ class MainActivity : Activity() {
     private fun onPasteInviteClicked() {
         if (joined || joining || leaving) return
         val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-        val text = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+        val rawText = clipboard.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString() ?: ""
+        if (rawText.isBlank()) {
+            toast("クリップボードが空だよ。招待文をコピーしてからもう一度押してね")
+            return
+        }
+        // 全角で書かれた招待文でもサーバーURLを読めるよう先に半角化する。
+        val text = toHalfWidth(rawText)
         val server = Regex("(?:wss?|mqtts?)://[^\\s、。]+").find(text)?.value
             ?.trimEnd('。', '、', ',', '.', '）', ')', '】', '」', '"', '\'')
         val rest = if (server != null) text.replace(server, " ") else text
@@ -1597,7 +1643,8 @@ class MainActivity : Activity() {
     }
 
     private fun onJoinClicked() {
-        val server = serverInput.text.toString().trim()
+        // 全角で入力されたURL（ｍｑｔｔｓ：／／…）も受け付ける。
+        val server = toHalfWidth(serverInput.text.toString().trim())
         if (server.isEmpty()) {
             toast("サーバーURLを入力してください")
             return
@@ -1627,7 +1674,10 @@ class MainActivity : Activity() {
 
     private fun joinRoom(createdRoom: Boolean = false) {
         if (!nativeOk || joined || joining || leaving) return
-        val serverUrl = serverInput.text.toString().trim()
+        // 全角URLを半角化して入力欄へも戻す（招待コピーに全角URLが
+        // 混ざると友達側で読み取れないため）。
+        val serverUrl = toHalfWidth(serverInput.text.toString().trim())
+        serverInput.setText(serverUrl)
         val roomCode = normalizeRoomCode(roomInput.text.toString())
         roomInput.setText(roomCode)
         val displayName = validatedDisplayName() ?: run {
@@ -1641,7 +1691,10 @@ class MainActivity : Activity() {
         clearLocalMessageExcept(MSG_FOREGROUND)
         savedServer = serverUrl
         savedRoom = roomCode
-        savedName = displayName
+        // 再生成時の引き取り用には入力そのもの（空欄は空欄）を残す。
+        // 確定名「テスト」を残すと、空欄だった欄に「テスト」が
+        // 実入力として復元され、プレースホルダ表示と食い違う。
+        savedName = cleanedDisplayNameInput()
         updateButtons()
         // 音声のみ通話でも前面サービス（microphone）を入室時から開始する。
         // 接続待ちの間に画面を閉じられてもプロセスとマイクを守るため、

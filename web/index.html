@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.8 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.9 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -61,6 +61,7 @@
   ul#chatLog li.own{background:#EFE8D8;text-align:right}
   ul#chatLog .chatName{font-weight:700;color:var(--green-d);margin-right:8px}
   ul#chatLog li.own .chatName{color:var(--brown)}
+  ul#chatLog .chatTime{font-size:11px;color:var(--brown);margin-left:8px}
   .chatRow{display:flex;gap:10px;margin-top:10px}
   .chatRow input{flex:1;min-width:0}
   .chatRow button{flex:none;min-width:88px}
@@ -70,7 +71,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.8</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.9</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -223,6 +224,15 @@ window.addEventListener("error",function(ev){
 // ---------- 招待文 ----------
 function normalizeText(t){return t.replace(/[\u200b-\u200d\u2060\ufeff\u00ad]/g,"").replace(/\u3000/g," ")
   .replace(/[\uff01-\uff5e]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xfee0));}
+// チャット等で括弧や句読点に囲まれた招待でも接続先が壊れないよう、
+// URL・コード末尾にくっついた文章側の記号を取り除く。
+// スキームの大文字（MQTTS:// 等）も小文字へ揃える（WebSocket変換が
+// 小文字前提のため、そのままだと接続先URLエラーになっていた）。
+function cleanInviteValue(v){
+  return String(v||"").trim()
+    .replace(/[.,;:!?)\]}>」』】、。・'"]+$/,"")
+    .replace(/^(mqtts?|wss?):/i,function(m,s){return s.toLowerCase()+":";});
+}
 function parseInvite(text){
   text = normalizeText(text||"");
   // kotori://join?server=…&code=… や招待リンク（?server=…&code=…）形式。
@@ -238,13 +248,13 @@ function parseInvite(text){
       if(key==="server"||key==="code")params[key]=val;
     }
     if(params.code){
-      var qcode=params.code.replace(/-/g,"").toUpperCase();
+      var qcode=cleanInviteValue(params.code).replace(/-/g,"").toUpperCase();
       if(/^[A-Z0-9]{4,32}$/.test(qcode))
-        return {server:params.server||PUBLIC_URL,code:qcode};
+        return {server:cleanInviteValue(params.server)||PUBLIC_URL,code:qcode};
     }
   }
   const m = text.match(/(mqtts?|wss?):\/\/[^\s、。）)】」"'<>]+/i);
-  const server = m ? m[0].replace(/[.;:!?]+$/,"") : PUBLIC_URL;
+  const server = m ? cleanInviteValue(m[0]) : PUBLIC_URL;
   const rest = m ? text.replace(m[0]," ") : text;
   const label = rest.match(/(?:ルームコード|コード|code)\s*[:：]?\s*([A-Za-z0-9\- ]{4,60})/i);
   const candidates = [];
@@ -329,7 +339,7 @@ class MqttSignaling{
     this.seen=new Set(); this.buf=new Uint8Array(0);
     this.packetId=1; this.connacked=false; this.claimed=false; this.joined=false;
     this.lastRx=Date.now(); this.closed=false; this.timers=[];
-    const wsUrl=serverUrl.replace(/^mqtts:/,"wss:").replace(/^mqtt:/,"ws:");
+    const wsUrl=serverUrl.replace(/^mqtts:/i,"wss:").replace(/^mqtt:/i,"ws:");
     this.ws=new WebSocket(wsUrl,"mqtt");
     this.ws.binaryType="arraybuffer";
     this.ws.onopen=()=>this.send(mqttPacket(0x10,[
@@ -634,8 +644,20 @@ async function ensureMicInternal(){
   try{
     if(!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia))
       throw new Error("このブラウザはマイク取得に対応してないよ");
-    var stream=await navigator.mediaDevices.getUserMedia({
-      audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+    var stream;
+    try{
+      stream=await navigator.mediaDevices.getUserMedia({
+        audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+    }catch(e){
+      // 古い端末が音声処理の指定に対応できず弾く場合は、素のマイクで
+      // もう一度だけ試す（聞く専門に落とす前に救う）。
+      if(!e||e.name!=="OverconstrainedError")throw e;
+      stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    }
+    if(!stream.getAudioTracks().length){
+      stream.getTracks().forEach(function(t){t.stop();});
+      throw new Error("マイクの音声トラックが取れなかったよ");
+    }
     if(state.leaving||micGen!==(state.enterGen||0)){
       // マイク確認中に退出していたら、遅れて届いたマイクは止める
       stream.getTracks().forEach(function(t){t.stop();});
@@ -699,7 +721,11 @@ function analyserFor(stream){
 }
 function levelOf(an){
   if(!an)return 0;
-  const data=new Uint8Array(an.fftSize); an.getByteTimeDomainData(data);
+  // メーターは毎フレーム呼ばれるので、古いタブレットでもGCを
+  // 増やさないようバッファを使い回す。
+  if(!an._levelBuf||an._levelBuf.length!==an.fftSize)
+    an._levelBuf=new Uint8Array(an.fftSize);
+  const data=an._levelBuf; an.getByteTimeDomainData(data);
   let sum=0; for(const v of data){const d=(v-128)/128;sum+=d*d;}
   return Math.sqrt(sum/data.length);
 }
@@ -776,6 +802,11 @@ function unlockNotifyAudio(){
     if(!AC)return;
     if(!state.notifyAudioCtx)state.notifyAudioCtx=new AC();
     resumeAudioCtx(state.notifyAudioCtx);
+    // iOS等はユーザー操作の中でないと再開できない。マイクメーター・
+    // 発話表示用のコンテキストもここで一緒に再開する（止まったままだと
+    // 声は通っていてもメーターと発話枠が動かない）。
+    resumeAudioCtx(state.audioCtx);
+    resumeAudioCtx(state.dummyAudioCtx);
   }catch(e){}
 }
 function playNotifySound(joined){
@@ -809,6 +840,12 @@ function appendChatMessage(name,text,own){
   nameEl.textContent=name; // textContent なのでHTMLとして解釈されない
   li.appendChild(nameEl);
   li.appendChild(document.createTextNode(text));
+  var timeEl=document.createElement("span");
+  timeEl.className="chatTime";
+  var now=new Date();
+  timeEl.textContent=String(now.getHours()).padStart(2,"0")
+    +":"+String(now.getMinutes()).padStart(2,"0");
+  li.appendChild(timeEl);
   var nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<60;
   log.appendChild(li);
   while(log.children.length>50){
@@ -1056,6 +1093,7 @@ function attachZoom(frame,video,isEnabled){
     frame.classList.toggle("zoomed",scale>1);
   }
   function clampPan(){
+    if(scale===1)return; // 定期判定から呼ばれてもレイアウト計算をしない
     const r=frame.getBoundingClientRect();
     if(!r.width||!r.height)return;
     const mx=(scale-1)*r.width/2,my=(scale-1)*r.height/2;
@@ -1510,6 +1548,12 @@ async function enter(server,code){
     notice("この招待はアプリ版用の直結サーバーだよ。ブラウザ版では使えないので、アプリ版で開くか、mqtts:// の招待文をもらってね");
     return;
   }
+  if(/^mqtt:\/\//i.test(server)&&location.protocol==="https:"){
+    // httpsページからは平文ws接続がブラウザに止められ、原因不明の
+    // 接続失敗に見える。先に理由と対処を伝える。
+    notice("この招待は暗号化なし（mqtt://）のサーバーだよ。httpsのブラウザ版からはつなげないので、mqtts:// の招待文をもらうか、アプリ版で開いてね");
+    return;
+  }
   if(!code){notice("ルームコードを読み取れなかったよ。招待文を丸ごと貼ってね");return;}
   state.entering=true;
   state.enterGen=(state.enterGen||0)+1;
@@ -1575,7 +1619,7 @@ function updateShareButton(){
   const can=!!(navigator.mediaDevices&&navigator.mediaDevices.getDisplayMedia);
   $("share").disabled=false;
   $("shareNote").textContent=can?""
-    :"このブラウザでは画面共有の送信ができないよ（ボタンは押せるけど送信は始まらない）。受信と音声通話はできるよ。";
+    :"このブラウザでは画面共有の送信ができないよ（ボタンは押せるけど送信は始まらない）。送る側はアプリ版を使ってね。受信と音声通話はできるよ。";
   $("share").textContent=state.sharing?"🖥 共有を止める":"🖥 画面を共有";
 }
 
@@ -1634,7 +1678,10 @@ $("mute").onclick=async()=>{
       // マイクが取れたらミュートへ反転させず、話せる状態にする
       state.muted=false;
       state.micTrack.enabled=true;
-      for(const p of state.peers.values())safeReplaceTrack(p.audioSender,state.micTrack);
+      for(const p of state.peers.values())
+        safeReplaceTrack(p.audioSender,state.micTrack).catch(function(){
+          notice("マイクを相手へつなぎ直せなかったよ。一度退出して入り直してね");
+        });
       updateMuteButton();
       if(state.sig)state.sig.setMuted(false);
       renderPeers();
@@ -1747,7 +1794,8 @@ function stopShare(expectedTrack){
       return true;
     });
     const dummy=dummyVideoTrack();
-    if(dummy){p.dummyTracks.push(dummy);safeReplaceTrack(p.videoSender,dummy);}
+    if(dummy){p.dummyTracks.push(dummy);
+      safeReplaceTrack(p.videoSender,dummy).catch(function(){});}
   }
   if(state.sig)state.sig.setSharing(false);
   updateShareButton(); renderPeers();
@@ -1815,6 +1863,18 @@ document.addEventListener("keydown",function(e){
   });
 });
 window.addEventListener("beforeunload",()=>{if(state.sig&&state.joined)state.sig.leave();});
+// モバイルでは beforeunload が来ないことがある。pagehide でも退出を
+// 知らせて、相手側に残像が15秒残らないようにする。
+window.addEventListener("pagehide",()=>{if(state.sig&&state.joined)state.sig.leave();});
+// アプリ切り替えから戻った直後は、タイマー間引きで相手に退出扱い
+// されていることがある。presence を即送り直して復帰を知らせる。
+document.addEventListener("visibilitychange",function(){
+  if(document.hidden)return;
+  resumeAudioCtx(state.audioCtx);
+  if(state.sig&&state.sig.claimed&&!state.leaving){
+    try{state.sig.publishPresence();}catch(e){}
+  }
+});
 
 // 招待リンク（?code=…&server=…）で開かれたら自動入力
 const inviteCode=queryParam("code");

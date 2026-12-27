@@ -158,6 +158,7 @@ impl CallSession {
         self.peers.clear();
         self.pending_peers.clear();
         self.pending_signals.clear();
+        self.chat_last_at.clear();
         self.muted = false;
         self.sharing = false;
         ClientMessage::Leave
@@ -176,6 +177,7 @@ impl CallSession {
                 self.peers.clear();
                 self.pending_peers.clear();
                 self.pending_signals.clear();
+                self.chat_last_at.clear();
                 // 既定は後から入った自分が先行ピア全員へ offer。
                 // SmallerPeerId では ID の小さい側だけが offer する。
                 let mut actions = Vec::new();
@@ -239,6 +241,9 @@ impl CallSession {
                 }
             }
             ServerMessage::PeerLeft { peer_id } => {
+                // レート制限の記録も消す（入退室の繰り返しで際限なく
+                // 溜まらない。再入室した相手の最初の発言も落とさない）。
+                self.chat_last_at.remove(&peer_id);
                 self.pending_peers.remove(&peer_id);
                 self.pending_signals.retain(|(from, _)| from != &peer_id);
                 if self.peers.remove(&peer_id).is_none() {
@@ -639,6 +644,29 @@ mod tests {
                 })
                 .is_empty());
         }
+    }
+
+    #[test]
+    fn chat_rate_limit_resets_when_peer_rejoins() {
+        let mut session = joined_session();
+        let chat = |session: &mut CallSession| {
+            session.handle(ServerMessage::Chat {
+                peer_id: "peer-1".into(),
+                display_name: "あお".into(),
+                text: "やあ".into(),
+            })
+        };
+        assert_eq!(chat(&mut session).len(), 1);
+        // 400ms未満の連投は落とす
+        assert!(chat(&mut session).is_empty());
+        // 退出→再入室した相手の最初の発言は落とさない
+        session.handle(ServerMessage::PeerLeft {
+            peer_id: "peer-1".into(),
+        });
+        session.handle(ServerMessage::PeerJoined {
+            peer: peer("peer-1", "あお"),
+        });
+        assert_eq!(chat(&mut session).len(), 1);
     }
 
     #[test]

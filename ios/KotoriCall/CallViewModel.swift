@@ -184,6 +184,72 @@ final class CallViewModel: ObservableObject {
         message = "接続をキャンセルしています…"
     }
 
+    /// 全角ASCII（英数字と ：／．等の記号）と全角スペースを半角へ寄せる。
+    /// 招待文が全角で書かれているとサーバーURL（mqtts：／／…）を
+    /// 読み取れず、コードだけ拾って既定サーバーの別部屋に入ってしまう。
+    /// applyingTransform(.fullwidthToHalfwidth) は「ルームコード」の
+    /// かなまで半角化してラベル照合を壊すので、ASCII 範囲だけ変換する。
+    static func halfWidthASCII(_ raw: String) -> String {
+        var result = ""
+        result.reserveCapacity(raw.count)
+        for scalar in raw.unicodeScalars {
+            if scalar.value >= 0xFF01 && scalar.value <= 0xFF5E,
+                let half = Unicode.Scalar(scalar.value - 0xFEE0)
+            {
+                result.unicodeScalars.append(half)
+            } else if scalar.value == 0x3000 {
+                result.append(" ")
+            } else {
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
+    }
+
+    /// 表示名から制御文字・双方向制御文字を除く（Rust 側
+    /// validate_display_name と同じ除去。自分の画面の参加者表示は
+    /// 入力そのまま出るため、ここでも除去して揃える）。
+    static func cleanedDisplayName(_ raw: String) -> String {
+        let cleaned = raw.unicodeScalars.filter { scalar in
+            !(scalar.value < 0x20
+                || (scalar.value >= 0x7F && scalar.value <= 0x9F)
+                || scalar.value == 0x200E || scalar.value == 0x200F
+                || (scalar.value >= 0x202A && scalar.value <= 0x202E)
+                || (scalar.value >= 0x2066 && scalar.value <= 0x2069))
+        }
+        return String(String.UnicodeScalarView(cleaned))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 接続先が LAN / Tailscale 等のローカル宛てか。
+    /// 以前は "10." 等の部分一致で判定していたため、公開サーバーの
+    /// ホスト名やポートにその文字列が含まれるだけでローカル
+    /// ネットワーク権限の案内を誤って出していた。ホストを取り出して
+    /// プライベートIP範囲で判定する。
+    static func isLocalServerURL(_ server: String) -> Bool {
+        guard let host = URLComponents(string: server)?.host?.lowercased(),
+            !host.isEmpty
+        else { return false }
+        if host == "localhost" || host.hasSuffix(".local") {
+            return true
+        }
+        // IPv6（URLComponents の host は角括弧なし）
+        if host.contains(":") {
+            return host == "::1" || host.hasPrefix("fe80:")
+                || host.hasPrefix("fc") || host.hasPrefix("fd")
+        }
+        let parts = host.split(separator: ".")
+        guard parts.count == 4,
+            let a = Int(String(parts[0])), let b = Int(String(parts[1])),
+            Int(String(parts[2])) != nil, Int(String(parts[3])) != nil
+        else { return false }
+        return a == 10 || a == 127
+            || (a == 172 && b >= 16 && b <= 31)
+            || (a == 192 && b == 168)
+            || (a == 100 && b >= 64 && b <= 127)  // Tailscale 100.64.0.0/10
+            || (a == 169 && b == 254)
+    }
+
     /// ルームコードを Rust側 RoomCode::parse と同じ形へ正規化する。
     static func normalizeRoomCode(_ raw: String) -> String {
         let halfWidth = raw.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? raw
@@ -195,14 +261,18 @@ final class CallViewModel: ObservableObject {
     func join(createdRoom: Bool = false) {
         // 接続中・退出中・入室中の二重入室を止める（join/leave 直列化）。
         guard !isInRoom, !isConnecting, !isLeaving else { return }
-        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 制御文字だけの名前は除去後に空となり「テスト」になる
+        // （入室が無言で失敗するのを防ぐ）。
+        let trimmedName = Self.cleanedDisplayName(displayName)
         let name = trimmedName.isEmpty ? "テスト" : trimmedName
         guard name.unicodeScalars.count <= 32 else {
             message = "⚠ 表示名は1〜32文字で入れてね（空欄なら「テスト」になるよ）"
             if createdRoom { restorePendingInvite() }
             return
         }
-        let server = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 全角で入力されたURL（ｍｑｔｔｓ：／／…）も受け付ける。
+        let server = Self.halfWidthASCII(
+            serverURL.trimmingCharacters(in: .whitespacesAndNewlines))
         // Rust側 RoomCode::parse と同じ正規化（全角→半角、空白・
         // ハイフン除去、大文字化）。手入力の空白区切りコードのまま
         // 招待をコピーすると、友達が別部屋に入ってしまうため。
@@ -227,6 +297,9 @@ final class CallViewModel: ObservableObject {
             return
         }
         roomCode = code
+        // 正規化した接続先を入力欄へも戻す（前後空白や全角URLのまま
+        // 招待をコピーすると友達側で読み取れないため）。
+        serverURL = server
         message = nil
         joinCancelRequested = false
         isConnecting = true
@@ -297,10 +370,7 @@ final class CallViewModel: ObservableObject {
                     self.statusText = NativeBridge.statusText
                     // 入力ミスか回線か分かるよう具体的に案内する。
                     // LAN/Tailscale 接続先ならローカルネットワーク権限も疑う。
-                    if server.contains("192.168.") || server.contains("10.")
-                        || server.contains("172.") || server.contains("100.")
-                        || server.contains("localhost") || server.contains(".local")
-                    {
+                    if Self.isLocalServerURL(server) {
                         self.message =
                             "⚠ 接続できませんでした。招待文と回線を確認してね。iPhone/iPadの設定 > Kotori Call > ローカルネットワークが許可されているかも見てね"
                     } else {
@@ -358,7 +428,16 @@ final class CallViewModel: ObservableObject {
 
     /// クリップボードの招待文からサーバーURLとルームコードを読み取る。
     func pasteInvite() {
-        let text = UIPasteboard.general.string ?? ""
+        let rawText = UIPasteboard.general.string ?? ""
+        if rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            // iOS の「貼り付けを許可」ダイアログで拒否した場合も空になる。
+            message =
+                "招待文を読み取れませんでした。招待文をコピーして、貼り付けの確認が出たら「許可」してもう一度押してね"
+            return
+        }
+        // 全角で書かれた招待文でもサーバーURLとコードを読めるよう
+        // 先に半角化する（かなのラベルはそのまま残る）。
+        let text = Self.halfWidthASCII(rawText)
         // サーバーURLは任意。コードだけの貼り付けは現在の接続先
         // （既定は公開ブローカー）で補完する。
         let serverRange = text.range(
@@ -555,7 +634,9 @@ final class CallViewModel: ObservableObject {
             lastVideoEpoch = nil
             knownPeers = nil
             notice = nil
-            message = nil
+            // 無言でロビーへ戻さない（Android版の「切断されました」
+            // トーストに相当）。理由の詳細は statusText 側にも残る。
+            message = "⚠ 切断されました。回線を確認してもう一度入室してね"
             chatMessages = []
             chatDraft = ""
             connectionSummary = ""

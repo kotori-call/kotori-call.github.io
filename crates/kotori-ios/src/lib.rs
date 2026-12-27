@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use kotori_client::media::H264Decoder;
 use kotori_client::{join_room, CallConfig, CallEvent, CallHandle, ShareProfile};
-use kotori_protocol::{PeerId, PeerInfo, RoomCode};
+use kotori_protocol::{validate_display_name, PeerId, PeerInfo, RoomCode};
 use tokio::runtime::Runtime;
 
 /// 再生バッファの上限（48kHz で1秒分）。溜まりすぎたら古い方を捨てる。
@@ -526,6 +526,8 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                 };
                 shared.push_chat(&display_name, &text, false);
             }
+            // 自分のログは送信時に表示済み（Windows版はこのイベントで表示）。
+            CallEvent::ChatSent(_) => {}
             CallEvent::SelfSpeaking(speaking) => {
                 let Some(mut shared) = lock_shared_current(generation) else {
                     break;
@@ -657,7 +659,10 @@ fn join_room_blocking(server_url: &str, room_code: &str, display_name: &str) -> 
         let mut shared = lock_shared();
         shared.joined = true;
         shared.self_id = handle.peer_id.clone();
-        shared.self_name = display_name.trim().to_string();
+        // 自分の表示名も相手に見える形（制御文字除去済み）で持つ。
+        // 入力そのままだと自分の画面だけ表示がずれたり反転したりする。
+        shared.self_name =
+            validate_display_name(display_name).unwrap_or_else(|_| display_name.trim().to_string());
         shared.peers = handle.peers.clone();
         shared.set_note(String::new());
         shared.refresh_screen_owner();

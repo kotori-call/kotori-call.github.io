@@ -13,7 +13,7 @@ mod screen;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::Arc;
 
 use eframe::egui;
@@ -45,6 +45,16 @@ const MIC_LEVEL_QUEUE: usize = 4;
 const SCREEN_FRAME_QUEUE: usize = 2;
 /// 転送済みで通話スレッド未処理の画面フレーム上限。
 const SCREEN_IN_FLIGHT: usize = 1;
+/// 通話スレッド→UI イベントキューの上限。最小化中など UI が
+/// 受け取れない間も際限なく溜めない（相手画面RGBAが主因）。
+const UI_EVENT_CAPACITY: usize = 256;
+/// UI未処理の相手画面フレーム上限（最新表示が目的なので少なくてよい）。
+const UI_VIDEO_IN_FLIGHT: usize = 2;
+/// UI未処理のマイク音量通知上限。
+const UI_LEVEL_IN_FLIGHT: usize = 2;
+/// UI未処理の落としてよい通知（チャット・ステータス）の上限。
+/// 残りの枠は入退室・切断などの状態通知用に空けておく。
+const UI_DROPPABLE_IN_FLIGHT: usize = 128;
 
 // Kotori 本体（軽くて、静かな、みんなの巣）に寄せた配色:
 // 温かい生成り色の背景、墨色の文字、葉っぱの緑のアクセント、巣の茶色。
@@ -502,6 +512,45 @@ enum UiEvent {
     Disconnected(Option<String>),
 }
 
+/// 通話スレッド→UI の有界イベント送信口。
+///
+/// - 相手画面・マイク音量は未処理上限を超えたら捨てる（次のフレーム／
+///   通知で追いつく。最小化中にRGBAが溜まってメモリを食わない）。
+/// - チャット・ステータスは上限を超えたら捨てる（ログ自体も50件上限）。
+/// - 入退室・切断などの状態通知は落とさず、キュー満杯なら空くまで待つ。
+///   落としてよい分に上限があるので、通常は待ちに入らない。
+struct UiEventSender {
+    tx: SyncSender<UiEvent>,
+    video_in_flight: Arc<InFlightLimiter>,
+    level_in_flight: Arc<InFlightLimiter>,
+    droppable_in_flight: Arc<InFlightLimiter>,
+}
+
+impl UiEventSender {
+    /// キューへ積めたら true。落とした／UIが閉じていたら false。
+    fn send(&self, event: UiEvent) -> bool {
+        let limiter = match &event {
+            UiEvent::RemoteVideo(..) => Some(&self.video_in_flight),
+            UiEvent::SelfLevel(_) => Some(&self.level_in_flight),
+            UiEvent::Chat { .. } | UiEvent::Status(_) => Some(&self.droppable_in_flight),
+            _ => None,
+        };
+        match limiter {
+            Some(limiter) => {
+                if !limiter.try_acquire() {
+                    return false;
+                }
+                if self.tx.try_send(event).is_err() {
+                    limiter.release();
+                    return false;
+                }
+                true
+            }
+            None => self.tx.send(event).is_ok(),
+        }
+    }
+}
+
 /// 入室・退出通知を表示しておく時間。
 const NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(6);
 
@@ -675,6 +724,10 @@ struct KotoriApp {
     speaking_peers: HashSet<String>,
     cmd_tx: Sender<UiCommand>,
     event_rx: Receiver<UiEvent>,
+    /// UiEventSender と共有する未処理数（受け取ったら枠を返す）。
+    event_video_in_flight: Arc<InFlightLimiter>,
+    event_level_in_flight: Arc<InFlightLimiter>,
+    event_droppable_in_flight: Arc<InFlightLimiter>,
     /// マイク送信ゲート（入室中だけ開く。音量メーターは閉じていても動く）。
     mic_gate: Arc<MediaGate>,
     /// 画面送信ゲート（共有中だけ開く）。
@@ -722,7 +775,16 @@ struct KotoriApp {
 impl Default for KotoriApp {
     fn default() -> Self {
         let (cmd_tx, cmd_rx) = channel::<UiCommand>();
-        let (event_tx, event_rx) = channel::<UiEvent>();
+        let (event_tx, event_rx) = sync_channel::<UiEvent>(UI_EVENT_CAPACITY);
+        let event_video_in_flight = InFlightLimiter::new(UI_VIDEO_IN_FLIGHT);
+        let event_level_in_flight = InFlightLimiter::new(UI_LEVEL_IN_FLIGHT);
+        let event_droppable_in_flight = InFlightLimiter::new(UI_DROPPABLE_IN_FLIGHT);
+        let event_tx = UiEventSender {
+            tx: event_tx,
+            video_in_flight: event_video_in_flight.clone(),
+            level_in_flight: event_level_in_flight.clone(),
+            droppable_in_flight: event_droppable_in_flight.clone(),
+        };
         let (tailscale_install_tx, tailscale_install_rx) = channel::<String>();
         let playback = audio::new_playback_buffer();
         let mic_in_flight = InFlightLimiter::new(MIC_IN_FLIGHT);
@@ -783,6 +845,9 @@ impl Default for KotoriApp {
             speaking_peers: HashSet::new(),
             cmd_tx,
             event_rx,
+            event_video_in_flight,
+            event_level_in_flight,
+            event_droppable_in_flight,
             mic_gate,
             screen_gate,
             mic_in_flight,
@@ -1071,7 +1136,7 @@ fn keyframe_variant_profile(profile: ScreenShareProfile, variant: bool) -> Scree
 #[allow(clippy::too_many_arguments)]
 fn spawn_call_thread(
     cmd_rx: Receiver<UiCommand>,
-    event_tx: Sender<UiEvent>,
+    event_tx: UiEventSender,
     #[allow(dead_code)] // audio feature 有効時に使う
     playback: audio::PlaybackBuffer,
     mic_in_flight: Arc<InFlightLimiter>,
@@ -1102,7 +1167,7 @@ fn spawn_call_thread(
             let mut decoders: BTreeMap<String, kotori_client::media::H264Decoder> =
                 BTreeMap::new();
             // クライアント側コマンドキュー満杯で送れなかったチャット。
-            // 少し待って送り直し、送れたら ChatSent で UI へ知らせる。
+            // 少し待って送り直す（ログ表示は CallEvent::ChatSent 時）。
             let mut pending_chats: VecDeque<String> = VecDeque::new();
             // std mpsc を tokio 側で受けるための橋渡し
             let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1113,16 +1178,15 @@ fn spawn_call_thread(
                     }
                 }
             });
-            // 保留チャットを送れるだけ送る。送れた分は ChatSent で
-            // UI へ返し、そこで自分のログへ出す（送れていないのに
-            // ログへ出して「届いたつもり」にならないため）。
+            // 保留チャットを通話クライアントへ渡せるだけ渡す。
+            // 自分のログ表示は、輸送キューへ渡せた時に返る
+            // CallEvent::ChatSent で行う（キュー投入時点では出さない）。
             macro_rules! flush_pending_chats {
                 () => {{
                     while let Some(text) = pending_chats.front() {
                         match &handle {
                             Some(h) if h.send_chat(text) => {
-                                let text = pending_chats.pop_front().unwrap();
-                                let _ = event_tx.send(UiEvent::ChatSent(text));
+                                pending_chats.pop_front();
                             }
                             _ => break,
                         }
@@ -1462,6 +1526,9 @@ fn spawn_call_thread(
                             Some(CallEvent::Chat { display_name, text, .. }) => {
                                 let _ = event_tx.send(UiEvent::Chat { display_name, text });
                             }
+                            Some(CallEvent::ChatSent(text)) => {
+                                let _ = event_tx.send(UiEvent::ChatSent(text));
+                            }
                             Some(CallEvent::Disconnected(reason)) => {
                                 audio::clear_playback(&playback);
                                 handle = None;
@@ -1536,7 +1603,7 @@ impl KotoriApp {
 
     /// チャット／リアクションを送る。検証を通って通話スレッドへ
     /// 渡せたら true（入力欄を空にしてよい）。自分のログ表示は
-    /// 実際に送れた時（UiEvent::ChatSent）に回す。
+    /// 輸送キューへ渡せた時（UiEvent::ChatSent）に回す。
     fn send_chat(&mut self, text: &str) -> bool {
         if !self.joined {
             self.set_transient_status("チャットは部屋に入ってから送れるよ".into());
@@ -1775,6 +1842,15 @@ impl KotoriApp {
 
     fn drain_events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.event_rx.try_recv() {
+            // 有界キューの枠を返す（送信側が次を積めるように）。
+            match &event {
+                UiEvent::RemoteVideo(..) => self.event_video_in_flight.release(),
+                UiEvent::SelfLevel(_) => self.event_level_in_flight.release(),
+                UiEvent::Chat { .. } | UiEvent::Status(_) => {
+                    self.event_droppable_in_flight.release()
+                }
+                _ => {}
+            }
             match event {
                 UiEvent::Joined(peers) => {
                     self.joined = true;
@@ -2107,7 +2183,9 @@ impl KotoriApp {
         }
         self.speaker_ok = status.output_error.is_none() && status.output_name.is_some();
         if let Some(error) = &status.output_error {
-            let note = format!("⚠ スピーカーが使えません: {error}");
+            let note = format!(
+                "⚠ スピーカーが使えません: {error}\n直し方: スピーカー／イヤホンを繋いで、Windowsの設定 > システム > サウンド で出力デバイスに選ばれているか確認してね。直れば自動で再確認するよ"
+            );
             self.mic_status = Some(match self.mic_status.take() {
                 Some(prev) => format!("{prev}\n{note}"),
                 None => note,
@@ -2313,8 +2391,20 @@ impl eframe::App for KotoriApp {
         self.prune_notices();
         // 全画面表示中は相手画面だけを出す（ズーム・M/Vキー・通知はそのまま使える）。
         if let Some(peer_id) = self.fullscreen_peer.clone() {
+            // 通常表示と同じく、フレームが4秒以上途絶えたら凍結画面を
+            // 出さず NO INPUT SIGNAL に落とす（静止画面は keepalive で届く）。
+            let frame_fresh = self
+                .remote_frame_at
+                .get(&peer_id)
+                .map(|at| at.elapsed() < std::time::Duration::from_secs(4))
+                .unwrap_or(false);
+            let peer_sharing = self
+                .peers
+                .get(&peer_id)
+                .map(|peer| peer.sharing)
+                .unwrap_or(false);
             let target = self.peers.get(&peer_id).and_then(|peer| {
-                if !peer.sharing {
+                if !peer.sharing || !frame_fresh {
                     return None;
                 }
                 self.remote_textures
@@ -2363,6 +2453,38 @@ impl eframe::App for KotoriApp {
                         self.set_fullscreen_peer(ctx, None);
                     }
                     ctx.request_repaint_after(repaint_delay(true));
+                    return;
+                }
+                None if peer_sharing => {
+                    // 共有中だが映像がまだ／途絶えた: 全画面のまま
+                    // NO INPUT SIGNAL を出す（閉じるボタンも残す）。
+                    let mut exit = false;
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::none().fill(egui::Color32::from_rgb(17, 17, 17)))
+                        .show(ctx, |ui| {
+                            let avail = ui.max_rect();
+                            ui.painter().text(
+                                avail.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "NO INPUT SIGNAL",
+                                egui::FontId::proportional(32.0),
+                                egui::Color32::from_rgb(250, 246, 238),
+                            );
+                            let button_rect = egui::Rect::from_min_size(
+                                egui::pos2(avail.max.x - 228.0, avail.min.y + 12.0),
+                                egui::vec2(216.0, 48.0),
+                            );
+                            if ui
+                                .put(button_rect, egui::Button::new("✕ 全画面を閉じる (Esc)"))
+                                .clicked()
+                            {
+                                exit = true;
+                            }
+                        });
+                    if exit {
+                        self.set_fullscreen_peer(ctx, None);
+                    }
+                    ctx.request_repaint_after(repaint_delay(false));
                     return;
                 }
                 None => {
@@ -2654,6 +2776,9 @@ impl eframe::App for KotoriApp {
                     )
                     .changed()
                 {
+                    // 手動で音量を変えたら一時ミュート状態は解けたものとする
+                    // （解除ボタンで古い音量へ戻って上書きしない）。
+                    self.volume_before_mute = None;
                     audio::set_playback_gain_percent(&self.playback_gain, self.volume_percent);
                 }
                 if ui.small_button("100%に戻す").clicked() {
@@ -2671,7 +2796,13 @@ impl eframe::App for KotoriApp {
                     if let Some(prev) = self.volume_before_mute.take() {
                         self.volume_percent = prev;
                     } else {
-                        self.volume_before_mute = Some(self.volume_percent);
+                        // 既に0%なら解除時に既定音量へ戻す（0%⇔0%で
+                        // ボタンが効かないように見えるのを防ぐ）。
+                        self.volume_before_mute = Some(if self.volume_percent == 0 {
+                            audio::PLAYBACK_GAIN_DEFAULT_PERCENT
+                        } else {
+                            self.volume_percent
+                        });
                         self.volume_percent = 0;
                     }
                     audio::set_playback_gain_percent(&self.playback_gain, self.volume_percent);
@@ -3168,6 +3299,41 @@ mod tests {
         assert!(!is_font_bytes(b""));
         assert!(!is_font_bytes(b"ttc"));
         assert!(!is_font_bytes(b"not a font"));
+    }
+
+    #[test]
+    fn ui_event_sender_bounds_video_level_and_droppable() {
+        // 最小化中など UI が受け取れなくても、相手画面・音量・
+        // チャット／ステータスが際限なく溜まらない。状態通知用の
+        // 枠は落としてよい分で埋まらない。
+        let (tx, rx) = sync_channel::<UiEvent>(8);
+        let video = InFlightLimiter::new(2);
+        let level = InFlightLimiter::new(2);
+        let droppable = InFlightLimiter::new(2);
+        let sender = UiEventSender {
+            tx,
+            video_in_flight: video.clone(),
+            level_in_flight: level.clone(),
+            droppable_in_flight: droppable.clone(),
+        };
+        let frame = || UiEvent::RemoteVideo("peer".into(), 1, 1, vec![0; 4]);
+        assert!(sender.send(frame()));
+        assert!(sender.send(frame()));
+        assert!(!sender.send(frame())); // 3枚目は捨てる
+        assert!(sender.send(UiEvent::SelfLevel(0.5)));
+        assert!(sender.send(UiEvent::SelfLevel(0.5)));
+        assert!(!sender.send(UiEvent::SelfLevel(0.5)));
+        assert!(sender.send(UiEvent::Status("a".into())));
+        assert!(sender.send(UiEvent::Status("b".into())));
+        assert!(!sender.send(UiEvent::Status("c".into())));
+        // 状態通知はまだ積める（枠が残っている）
+        assert!(sender.send(UiEvent::Disconnected(None)));
+        // UI が受け取って枠を返せば次が積める
+        match rx.try_recv() {
+            Ok(UiEvent::RemoteVideo(..)) => video.release(),
+            _ => panic!("expected video event"),
+        }
+        assert!(sender.send(frame()));
     }
 
     #[test]

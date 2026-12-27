@@ -90,12 +90,16 @@ pub enum CallEvent {
         speaking: bool,
     },
     /// 相手からのチャット（リアクション絵文字もこれで届く）。
-    /// 自分の送信はここには来ない（UI が送信時に表示する）。
     Chat {
         peer_id: PeerId,
         display_name: String,
         text: String,
     },
+    /// 自分のチャットを輸送キューへ渡せた（自分のログ表示はここで）。
+    /// `send_chat` の true はコマンドキュー投入時点なので、再接続中や
+    /// 輸送キュー満杯の間はまだ届いていない。ここが来る前に退出・
+    /// 切断したら、そのチャットは送られていない。
+    ChatSent(String),
     Error(String),
     /// シグナリングが切れた。自動で再接続を試みる（attempt回目、delay秒後）。
     Reconnecting {
@@ -252,9 +256,11 @@ impl CallHandle {
     }
 
     /// チャット（リアクション絵文字含む）を同じ部屋の全員へ送る。
-    /// 本文を検証し、送れたら true。空・200文字超え・キュー満杯は false
-    /// （UI は false の時、自分のログにも出さず入力を残すこと）。
-    /// 再接続中・入室確定前に送った分は actor が保持し、入室後に送る。
+    /// 本文を検証し、コマンドキューへ積めたら true。空・200文字超え・
+    /// キュー満杯は false（UI は false の時、入力を残すこと）。
+    /// 自分のログ表示は [`CallEvent::ChatSent`]（輸送キューへ渡せた時）
+    /// に回すこと。再接続中・入室確定前に送った分は actor が保持し、
+    /// 入室後に送る。
     pub fn send_chat(&self, text: &str) -> bool {
         let Some(text) = validate_chat_text(text) else {
             return false;
@@ -397,11 +403,43 @@ fn error_disposition(
 /// 超えたら古い方を捨てる（最新の発言・リアクションを優先）。
 const MAX_PENDING_CHATS: usize = 32;
 
-fn push_pending_chat(pending: &mut VecDeque<String>, text: String) {
-    if pending.len() >= MAX_PENDING_CHATS {
+/// 保持上限を超えたら古い方を捨てる。捨てたら true
+/// （呼び側が「送れなかった」と知らせるため）。
+fn push_pending_chat(pending: &mut VecDeque<String>, text: String) -> bool {
+    let dropped_oldest = pending.len() >= MAX_PENDING_CHATS;
+    if dropped_oldest {
         pending.pop_front();
     }
     pending.push_back(text);
+    dropped_oldest
+}
+
+/// 保留チャットを輸送キューへ渡せるだけ渡す。渡せた分だけ
+/// [`CallEvent::ChatSent`] を出す。輸送キュー満杯・切断中は
+/// 残りを保持し、tick／再入室時に送り直す（黙って落とさない）。
+fn flush_pending_chats(
+    pending: &mut VecDeque<String>,
+    out_tx: &mpsc::Sender<ClientMessage>,
+    events: &mpsc::Sender<CallEvent>,
+) {
+    while let Some(text) = pending.front() {
+        match out_tx.try_send(ClientMessage::Chat { text: text.clone() }) {
+            Ok(()) => {
+                let text = pending.pop_front().unwrap();
+                let _ = events.try_send(CallEvent::ChatSent(text));
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+/// 保留上限で古いチャットを捨てたことを UI へ知らせる。
+fn report_dropped_pending_chat(events: &mpsc::Sender<CallEvent>, dropped: bool) {
+    if dropped {
+        let _ = events.try_send(CallEvent::Error(
+            "チャットが詰まって、古い分は送れなかったよ".into(),
+        ));
+    }
 }
 
 /// 再接続の待ち時間（秒）。1→2→4→8→15で頭打ち。
@@ -491,6 +529,7 @@ async fn run_actor(
                     delay,
                     &gate,
                     &mut pending_chats,
+                    &events,
                 )
                 .await
                 {
@@ -601,9 +640,8 @@ async fn run_actor(
                             }
                         }
                         // 再接続中・入室確定前に送られたチャットを届ける。
-                        for text in pending_chats.drain(..) {
-                            let _ = out_tx.try_send(ClientMessage::Chat { text });
-                        }
+                        // 輸送キューが満杯なら残りは tick で送り直す。
+                        flush_pending_chats(&mut pending_chats, &out_tx, &events);
                     }
                     let mut suppress_error_action = false;
                     if let ServerMessage::Error { code, message } = &msg {
@@ -697,6 +735,10 @@ async fn run_actor(
                     }
                 }
                 _ = tick.tick() => {
+                    // 輸送キュー満杯で残っていたチャットの送り直し。
+                    if session.is_joined() {
+                        flush_pending_chats(&mut pending_chats, &out_tx, &events);
+                    }
                     // ICE restart が必要なピアを処理する:
                     // - Failed 通知済み
                     // - Disconnected が10秒以上続く（半開き）
@@ -876,12 +918,13 @@ async fn run_actor(
                             }
                         }
                         Some(Command::Chat(text)) => {
+                            // 入室済みでも輸送キュー満杯なら保持して
+                            // tick で送り直す。入室確定前（再接続の claim 中
+                            // など）は Joined 後に送る（黙って落とさない）。
+                            let dropped = push_pending_chat(&mut pending_chats, text);
+                            report_dropped_pending_chat(&events, dropped);
                             if session.is_joined() {
-                                let _ = out_tx.try_send(ClientMessage::Chat { text });
-                            } else {
-                                // 入室確定前（再接続の claim 中など）は保持して
-                                // Joined 後に送る（黙って落とさない）。
-                                push_pending_chat(&mut pending_chats, text);
+                                flush_pending_chats(&mut pending_chats, &out_tx, &events);
                             }
                         }
                         Some(Command::Leave) | None => {
@@ -931,6 +974,7 @@ async fn run_actor(
             delay,
             &gate,
             &mut pending_chats,
+            &events,
         )
         .await
         {
@@ -1074,6 +1118,7 @@ async fn maybe_restart(
 }
 
 /// 再接続の待ち時間。Leave が来たら true。ミュート/共有の変更は覚えておく。
+#[allow(clippy::too_many_arguments)]
 async fn wait_or_leave(
     cmd_rx: &mut mpsc::Receiver<Command>,
     muted: &mut bool,
@@ -1082,6 +1127,7 @@ async fn wait_or_leave(
     delay_secs: u64,
     gate: &MediaGate,
     pending_chats: &mut VecDeque<String>,
+    events: &mpsc::Sender<CallEvent>,
 ) -> bool {
     let deadline = tokio::time::sleep(Duration::from_secs(delay_secs));
     tokio::pin!(deadline);
@@ -1100,7 +1146,10 @@ async fn wait_or_leave(
                     pacer.set_profile(profile);
                 }
                 // 再接続待ちのチャットは捨てず、再入室後に送る。
-                Some(Command::Chat(text)) => push_pending_chat(pending_chats, text),
+                Some(Command::Chat(text)) => {
+                    let dropped = push_pending_chat(pending_chats, text);
+                    report_dropped_pending_chat(events, dropped);
+                }
                 _ => {}
             }
         }
@@ -1896,10 +1945,41 @@ mod tests {
     fn pending_chats_are_capped_dropping_oldest() {
         let mut pending = VecDeque::new();
         for i in 0..MAX_PENDING_CHATS + 5 {
-            push_pending_chat(&mut pending, format!("m{i}"));
+            let dropped = push_pending_chat(&mut pending, format!("m{i}"));
+            assert_eq!(dropped, i >= MAX_PENDING_CHATS);
         }
         assert_eq!(pending.len(), MAX_PENDING_CHATS);
         assert_eq!(pending.front().map(String::as_str), Some("m5"));
+    }
+
+    #[test]
+    fn flush_pending_chats_keeps_unsent_until_transport_accepts() {
+        // 輸送キュー満杯の間は ChatSent を出さず保持し、空いたら
+        // 順番どおり渡して初めて ChatSent を出す。
+        let (out_tx, mut out_rx) = mpsc::channel::<ClientMessage>(1);
+        let (event_tx, mut event_rx) = mpsc::channel::<CallEvent>(4);
+        out_tx.try_send(ClientMessage::Ping).unwrap();
+        let mut pending = VecDeque::from(["1".to_string(), "2".to_string()]);
+        flush_pending_chats(&mut pending, &out_tx, &event_tx);
+        assert_eq!(pending.len(), 2);
+        assert!(event_rx.try_recv().is_err());
+        assert!(matches!(out_rx.try_recv(), Ok(ClientMessage::Ping)));
+        flush_pending_chats(&mut pending, &out_tx, &event_tx);
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(
+            out_rx.try_recv(),
+            Ok(ClientMessage::Chat { text }) if text == "1"
+        ));
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CallEvent::ChatSent(text)) if text == "1"
+        ));
+        flush_pending_chats(&mut pending, &out_tx, &event_tx);
+        assert!(pending.is_empty());
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CallEvent::ChatSent(text)) if text == "2"
+        ));
     }
 
     #[test]
