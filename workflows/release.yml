@@ -20,7 +20,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist tmp
-          # 各ビルドの最新成功runを自動で使う（ブラウザ画面共有修正＋表示名テスト入り以降）
+          # 各ビルドの最新成功runを自動で使う（2026-12-27 監査バグ修正入り以降）
           latest_run() {
             gh run list --repo "$GITHUB_REPOSITORY" --workflow "$1" --status success --limit 1 --json databaseId --jq '.[0].databaseId'
           }
@@ -51,6 +51,7 @@ jobs:
           - Windows: kotori-call-v1.0.0-beta.1-windows-x64.exe
           - Android: kotori-call-v1.0.0-beta.1-android-arm64.apk（上書きできない場合は旧版を削除してから入れてください）
           - iOS: kotori-call-v1.0.0-beta.1-ios.ipa（未署名。AltStoreでの再署名が必要です）
+          - 2026-12-27 監査バグ修正: 静止画面がNO INPUT SIGNALになる問題、退出→再入室の競合、接続中キャンセル、同時共有の混線などを修正
           EOF
           if gh release view v1.0.0-beta.1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload v1.0.0-beta.1 --repo "$GITHUB_REPOSITORY" --clobber dist/*

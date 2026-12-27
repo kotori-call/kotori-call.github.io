@@ -561,6 +561,8 @@ struct KotoriApp {
     server_url: String,
     room_code: String,
     display_name: String,
+    /// 入室時に確定した自分の表示名（参加者欄の「テスト（自分）」表示用）。
+    self_name: String,
     joined: bool,
     /// 入室処理中（連打で二重入室・幽霊参加者を作らないようボタンを止める）。
     connecting: bool,
@@ -628,7 +630,6 @@ struct KotoriApp {
     audio_checked_at: Option<std::time::Instant>,
     /// 相手の画面フレームを最後に受け取った時刻（受信中は再描画を速くする）。
     last_remote_frame_at: Option<std::time::Instant>,
-    remote_frame_at: BTreeMap<String, std::time::Instant>,
     ever_shared: std::collections::BTreeSet<String>,
     /// 日本語フォントが全滅した時の警告（画面上部に出す）。
     font_warning: Option<String>,
@@ -657,6 +658,7 @@ impl Default for KotoriApp {
             server_url: PUBLIC_SIGNALING_URL.into(),
             room_code: String::new(),
             display_name: String::new(),
+            self_name: String::new(),
             joined: false,
             connecting: false,
             hosting: false,
@@ -702,7 +704,6 @@ impl Default for KotoriApp {
             audio_status_cache: None,
             audio_checked_at: None,
             last_remote_frame_at: None,
-            remote_frame_at: BTreeMap::new(),
             ever_shared: std::collections::BTreeSet::new(),
             font_warning: None,
             name_error: None,
@@ -818,6 +819,10 @@ fn validate_display_name(raw: &str) -> Option<String> {
     let name = raw.trim();
     if name.is_empty() {
         Some("テスト".to_string())
+    } else if name.chars().count() > 32 {
+        // プロトコル上限（1〜32文字）。超えると入室自体が弾かれるため
+        // ここで止めて理由を出す。
+        None
     } else {
         Some(name.to_string())
     }
@@ -1316,6 +1321,9 @@ impl KotoriApp {
                     self.remote_textures.clear();
                     self.remote_views.clear();
                     self.remote_frames.clear();
+                    // NO INPUT SIGNAL の状態は入室ごとにリセットする。
+                    self.ever_shared.clear();
+                    self.last_remote_frame_at = None;
                     self.status = format!("部屋 {} に入室しました", self.room_code);
                     self.start_audio();
                 }
@@ -1328,6 +1336,7 @@ impl KotoriApp {
                     self.remote_textures.remove(&id);
                     self.remote_views.remove(&id);
                     self.remote_frames.remove(&id);
+                    self.ever_shared.remove(&id);
                     if let Some(peer) = self.peers.remove(&id) {
                         self.status = format!("{} が退出しました", peer.display_name);
                     }
@@ -1358,8 +1367,6 @@ impl KotoriApp {
                     }
                 }
                 UiEvent::RemoteVideo(peer_id, w, h, rgba) => {
-                    self.remote_frame_at
-                        .insert(peer_id.clone(), std::time::Instant::now());
                     self.ever_shared.insert(peer_id.clone());
                     self.remote_frames.insert(peer_id, (w, h, rgba));
                     self.last_remote_frame_at = Some(std::time::Instant::now());
@@ -1390,6 +1397,7 @@ impl KotoriApp {
                     self.remote_frames.clear();
                     self.remote_textures.clear();
                     self.remote_views.clear();
+                    self.ever_shared.clear();
                     self.last_remote_frame_at = None;
                     self.status = reason.unwrap_or_else(|| "切断しました".into());
                 }
@@ -1421,10 +1429,13 @@ impl KotoriApp {
         match validate_display_name(&self.display_name) {
             Some(name) => {
                 self.name_error = None;
+                // 参加者欄は入力欄ではなく入室時の確定名で出す。
+                self.self_name = name.clone();
                 Some(name)
             }
             None => {
-                self.name_error = Some("⚠ 表示名を入れてね（友達に表示される名前だよ）".into());
+                self.name_error =
+                    Some("⚠ 表示名は1〜32文字で入れてね（空欄なら「テスト」になるよ）".into());
                 None
             }
         }
@@ -2064,10 +2075,10 @@ impl eframe::App for KotoriApp {
             ui.separator();
             ui.label("参加者");
             if self.joined {
-                let mut label = if self.display_name.is_empty() {
-                    "自分".to_string()
+                let mut label = if self.self_name.is_empty() {
+                    "テスト（自分）".to_string()
                 } else {
-                    format!("{}（自分）", self.display_name)
+                    format!("{}（自分）", self.self_name)
                 };
                 if self.self_speaking && !self.muted {
                     label = format!("🟢 {label} 🎙 話してます");
@@ -2118,11 +2129,11 @@ impl eframe::App for KotoriApp {
                     shown_screen = true;
                 }
                 ui.label(format!("🖥 {} の画面", peer.display_name));
-                let fresh = self
-                    .remote_frame_at
-                    .get(&peer.peer_id)
-                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3));
-                if peer.sharing && fresh {
+                // 共有中は静止画面でも最後のフレームを出し続ける
+                // （フレームが来ないだけで NO INPUT SIGNAL にしない）。
+                // NO INPUT SIGNAL は「共有中だがまだ映像なし」か
+                // 「共有が止まった後」だけ。
+                if peer.sharing {
                     // テクスチャの借用を先に切ってから、相手ごとの表示状態を触る
                     let texture = self
                         .remote_textures
@@ -2485,6 +2496,11 @@ mod tests {
         assert_eq!(validate_display_name("   "), Some("テスト".to_string()));
         assert_eq!(validate_display_name("　"), Some("テスト".to_string()));
         assert_eq!(validate_display_name(" あお "), Some("あお".to_string()));
+        assert_eq!(
+            validate_display_name(&"あ".repeat(32)).map(|n| n.chars().count()),
+            Some(32)
+        );
+        assert_eq!(validate_display_name(&"あ".repeat(33)), None);
     }
 
     #[test]

@@ -20,6 +20,8 @@ final class CallViewModel: ObservableObject {
     @Published private(set) var isLeaving = false
     @Published private(set) var isMuted = false
     @Published private(set) var remoteImage: UIImage?
+    /// NO INPUT SIGNAL 表示の要否（Rust 側判定。未共有時は false）。
+    @Published private(set) var showNoInput = false
     @Published var message: String?
     /// マイク許可が拒否されている（設定アプリへの案内ボタンを出す）。
     @Published private(set) var micPermissionDenied = false
@@ -29,10 +31,13 @@ final class CallViewModel: ObservableObject {
     private let audio = AudioEngine()
     private var statusTimer: Timer?
     private var videoTimer: Timer?
-    /// 相手画面の最終フレーム受信時刻。共有停止・退出の通知口が
-    /// Rust 側に無いため、フレームが止まって一定時間で画面を消す。
-    private var lastRemoteFrameAt: Date?
-    private static let remoteImageTimeout: TimeInterval = 3.0
+    /// 画面スロット世代の前回値。変わったら古い相手画面を消す。
+    private var lastVideoEpoch: UInt64?
+    /// 接続中のキャンセル要求。入室完了時に退出へ回す。
+    private var joinCancelRequested = false
+    /// 部屋作成失敗時に戻す前の招待情報（失敗で前の招待を消さない）。
+    private var pendingRestoreServer: String?
+    private var pendingRestoreCode: String?
 
     init() {
         displayName = UserDefaults.standard.string(forKey: "displayName") ?? ""
@@ -49,38 +54,79 @@ final class CallViewModel: ObservableObject {
     /// 友達は招待文を貼るだけ（アカウントもポート開放も不要）。
     func createRoom() {
         guard !isInRoom, !isConnecting, !isLeaving else { return }
+        // 失敗したら前の招待情報へ戻せるよう控えておく。
+        pendingRestoreServer = serverURL
+        pendingRestoreCode = roomCode
         serverURL = Self.publicSignalingURL
         roomCode = NativeBridge.generateRoomCode()
-        join()
+        join(createdRoom: true)
     }
 
-    func join() {
+    /// 部屋作成に失敗した時、前の招待情報へ戻す。
+    private func restorePendingInvite() {
+        if let pendingRestoreServer { serverURL = pendingRestoreServer }
+        if let pendingRestoreCode { roomCode = pendingRestoreCode }
+        pendingRestoreServer = nil
+        pendingRestoreCode = nil
+    }
+
+    /// 接続中のキャンセル。入室処理の完了時に退出へ回す。
+    func cancelConnecting() {
+        guard isConnecting, !joinCancelRequested else { return }
+        joinCancelRequested = true
+        message = "接続をキャンセルしています…"
+    }
+
+    func join(createdRoom: Bool = false) {
         // 接続中・退出中・入室中の二重入室を止める（join/leave 直列化）。
         guard !isInRoom, !isConnecting, !isLeaving else { return }
         let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = trimmedName.isEmpty ? "テスト" : trimmedName
+        guard name.count <= 32 else {
+            message = "⚠ 表示名は1〜32文字で入れてね（空欄なら「テスト」になるよ）"
+            if createdRoom { restorePendingInvite() }
+            return
+        }
         let server = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
         let code = roomCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard server.hasPrefix("ws://") || server.hasPrefix("wss://")
             || server.hasPrefix("mqtt://") || server.hasPrefix("mqtts://")
         else {
             message = "サーバーURLは招待文にある接続先をそのまま入れてね"
+            if createdRoom { restorePendingInvite() }
             return
         }
         guard !code.isEmpty else {
             message = "ルームコードを入れるか、「部屋を作る」を押してね"
+            if createdRoom { restorePendingInvite() }
             return
         }
         roomCode = code
         message = nil
+        joinCancelRequested = false
         isConnecting = true
         statusText = "接続中…"
 
         AudioEngine.requestMicrophonePermission { [weak self] granted in
             guard let self else { return }
             self.micPermissionDenied = !granted
-            if !granted {
-                self.message = "⚠ マイクの許可がないので声が届きません。下のボタンから設定を開いて許可してね"
+            if self.joinCancelRequested {
+                self.joinCancelRequested = false
+                self.isConnecting = false
+                self.statusText = "未接続"
+                self.message = "接続をキャンセルしました"
+                if createdRoom { self.restorePendingInvite() }
+                return
+            }
+            guard granted else {
+                // マイク拒否時は入室しない（声が届かないまま入っても
+                // 気づけないため）。設定アプリへの案内を出す。
+                self.isConnecting = false
+                self.statusText = "未接続"
+                self.message =
+                    "⚠ マイクの許可がないので入室しませんでした。下のボタンから設定を開いて許可してね"
+                if createdRoom { self.restorePendingInvite() }
+                return
             }
             Task {
                 // join は最大15秒ブロックするのでバックグラウンドで呼ぶ。
@@ -88,13 +134,32 @@ final class CallViewModel: ObservableObject {
                     NativeBridge.joinRoom(serverURL: server, roomCode: code, displayName: name)
                 }.value
                 self.isConnecting = false
+                if self.joinCancelRequested {
+                    // 接続中のキャンセル: 入室できていても即退出する。
+                    self.joinCancelRequested = false
+                    self.isInRoom = false
+                    self.statusText = "未接続"
+                    self.message = "接続をキャンセルしました"
+                    if createdRoom { self.restorePendingInvite() }
+                    if ok {
+                        await Task.detached(priority: .userInitiated) {
+                            NativeBridge.leaveRoom()
+                        }.value
+                    }
+                    return
+                }
                 if ok {
                     self.isInRoom = true
-                    self.isMuted = false
+                    self.message = nil
+                    self.pendingRestoreServer = nil
+                    self.pendingRestoreCode = nil
+                    // ミュート状態は再入室でも保持する。
+                    NativeBridge.setMuted(self.isMuted)
                     self.statusText = NativeBridge.statusText
                     self.startAudioAndTimers()
                 } else {
                     self.statusText = NativeBridge.statusText
+                    if createdRoom { self.restorePendingInvite() }
                 }
             }
         }
@@ -104,7 +169,8 @@ final class CallViewModel: ObservableObject {
     func refreshMicPermission() {
         let denied = AVAudioSession.sharedInstance().recordPermission == .denied
         if micPermissionDenied && !denied {
-            message = "マイクが許可されました。もう一度「部屋に入る」を押してね"
+            // 許可が戻ったらエラー表示は消す。
+            message = nil
         }
         micPermissionDenied = denied
     }
@@ -113,9 +179,10 @@ final class CallViewModel: ObservableObject {
         guard isInRoom, !isLeaving else { return }
         stopAudioAndTimers()
         isInRoom = false
-        isMuted = false
+        // ミュート状態は次回入室でも保持する。
         remoteImage = nil
-        lastRemoteFrameAt = nil
+        showNoInput = false
+        lastVideoEpoch = nil
         // 退出完了までは「退出中…」を表示し、入室ボタンを止める。
         // 先に再入室できると、遅れて終わる退出処理（Rust 側の
         // teardown）が新しい通話を切ってしまうため。
@@ -209,9 +276,14 @@ final class CallViewModel: ObservableObject {
             }
         }
         remoteImage = nil
-        lastRemoteFrameAt = nil
+        showNoInput = false
+        lastVideoEpoch = NativeBridge.videoEpoch
         do {
             try audio.start()
+            // 音声が始まったら前回の音声エラー表示は消す。
+            if message?.contains("音声") == true {
+                message = nil
+            }
         } catch {
             message = "音声を開始できませんでした: \(error.localizedDescription)"
         }
@@ -241,25 +313,29 @@ final class CallViewModel: ObservableObject {
         if isInRoom && !NativeBridge.isJoined {
             stopAudioAndTimers()
             isInRoom = false
-            isMuted = false
+            // ミュート状態は再入室でも保持する。
             remoteImage = nil
-            lastRemoteFrameAt = nil
+            showNoInput = false
+            lastVideoEpoch = nil
         }
     }
 
     private func refreshVideo() {
+        // 画面スロットの持ち主が変わったら古い画面（残像）を消す。
+        let epoch = NativeBridge.videoEpoch
+        if epoch != lastVideoEpoch {
+            lastVideoEpoch = epoch
+            remoteImage = nil
+        }
+        // NO INPUT SIGNAL の要否は Rust 側判定（共有中・静止画面では
+        // 出さず、未共有時も出さない。共有停止後だけ出す）。
+        showNoInput = NativeBridge.noInputSignal
+        if showNoInput {
+            remoteImage = nil
+        }
         guard let frame = NativeBridge.pollVideoFrame() else {
-            // 相手が共有を止めた/退出するとフレームが来なくなる。
-            // 古い画面を残さないよう、一定時間で消す。
-            if remoteImage != nil, let last = lastRemoteFrameAt,
-                Date().timeIntervalSince(last) > Self.remoteImageTimeout
-            {
-                remoteImage = nil
-                lastRemoteFrameAt = nil
-            }
             return
         }
-        lastRemoteFrameAt = Date()
         let data = Data(frame.rgba)
         guard let provider = CGDataProvider(data: data as CFData),
             let image = CGImage(

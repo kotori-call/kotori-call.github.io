@@ -51,9 +51,35 @@ class CallService : Service() {
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
 
-    // フレーム詰め直し用バッファ（キャプチャスレッドでのみ触る）
+    // フレーム詰め直し用バッファ（キャプチャスレッドでのみ触る）。
+    // 保持フレーム再送用に2枚を交互に使う（書き込み中のバッファと
+    // 保持中のバッファを分けて、再送で古い画面に戻さない）。
     private var frameBuffer: ByteArray? = null
+    private var lastFrameBuffer: ByteArray? = null
+    private var lastFrameWidth = 0
+    private var lastFrameHeight = 0
     private var lastFrameAtMs = 0L
+
+    /**
+     * 静止画面の保持フレーム再送。MediaProjection は画面が変わらないと
+     * フレームを出さないため、共有中は1〜2秒間隔で最後のフレームを
+     * 送り直す（受信側の NO INPUT SIGNAL 誤判定と後入り者対策。
+     * Rust 側でも同じ再送をする二重の保険）。
+     */
+    private val keepaliveRunnable = object : Runnable {
+        override fun run() {
+            val handler = captureHandler ?: return
+            if (!isSharing) return
+            val frame = lastFrameBuffer
+            if (frame != null && lastFrameWidth > 0 && lastFrameHeight > 0 &&
+                SystemClock.uptimeMillis() - lastFrameAtMs >= KEEPALIVE_INTERVAL_MS
+            ) {
+                NativeBridge.sendScreenFrame(frame, lastFrameWidth, lastFrameHeight)
+                lastFrameAtMs = SystemClock.uptimeMillis()
+            }
+            handler.postDelayed(this, KEEPALIVE_CHECK_MS)
+        }
+    }
 
     // 現在のキャプチャ寸法。回転で変わるので固定値として握らない。
     @Volatile private var captureWidth = 0
@@ -83,7 +109,9 @@ class CallService : Service() {
             ACTION_START_CALL -> {
                 // 音声のみ通話: microphone 種別だけで前面サービス化する。
                 // 万一共有中なら mediaProjection 種別を落とさない。
-                if (!startForegroundWithTypes(sharing = isSharing)) {
+                if (startForegroundWithTypes(sharing = isSharing)) {
+                    clearError()
+                } else {
                     isInCall = false
                     setError(
                         "⚠ 通話中の前面サービスを開始できませんでした。" +
@@ -289,6 +317,10 @@ class CallService : Service() {
             // 登録できなくても共有自体は続ける（回転時は寸法が古いまま）
         }
         NativeBridge.setSharing(true)
+        clearError()
+        // 静止画面でも保持フレームを定期再送する。
+        handler.removeCallbacks(keepaliveRunnable)
+        handler.postDelayed(keepaliveRunnable, KEEPALIVE_CHECK_MS)
         return true
     }
 
@@ -364,6 +396,10 @@ class CallService : Service() {
         captureWidth = width
         captureHeight = height
         frameBuffer = ByteArray(width * height * 4)
+        // 寸法が変わったら古い寸法の保持フレームは再送しない。
+        lastFrameBuffer = null
+        lastFrameWidth = 0
+        lastFrameHeight = 0
         // 旧 Reader は Surface 差し替え後に閉じる（先に閉じると
         // VirtualDisplay の描画先が無くなる瞬間ができる）。
         try {
@@ -430,6 +466,16 @@ class CallService : Service() {
                 }
             }
             NativeBridge.sendScreenFrame(out, width, height)
+            // 保持フレームとして残し、次フレームはもう1枚へ書く。
+            val previous = lastFrameBuffer
+            lastFrameBuffer = out
+            lastFrameWidth = width
+            lastFrameHeight = height
+            frameBuffer = if (previous != null && previous.size == out.size) {
+                previous
+            } else {
+                null
+            }
         } finally {
             image.close()
         }
@@ -438,6 +484,10 @@ class CallService : Service() {
     private fun stopSharing() {
         val wasSharing = isSharing
         isSharing = false
+        captureHandler?.removeCallbacks(keepaliveRunnable)
+        lastFrameBuffer = null
+        lastFrameWidth = 0
+        lastFrameHeight = 0
         try {
             displayManager?.unregisterDisplayListener(displayListener)
         } catch (e: Exception) {
@@ -502,6 +552,8 @@ class CallService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val MAX_CAPTURE_LONG_SIDE = 1280
         private const val MIN_FRAME_INTERVAL_MS = 16L // 60fps上限
+        private const val KEEPALIVE_INTERVAL_MS = 1_200L // 静止画面の再送間隔
+        private const val KEEPALIVE_CHECK_MS = 500L
 
         const val ACTION_START_CALL = "app.kotoricall.START_CALL"
         const val ACTION_START_SHARE = "app.kotoricall.START_SHARE"
@@ -532,6 +584,12 @@ class CallService : Service() {
         @Synchronized
         fun setError(message: String) {
             pendingError = message
+        }
+
+        /** 成功したら古い失敗メッセージを消す。 */
+        @Synchronized
+        fun clearError() {
+            pendingError = null
         }
 
         /** 失敗メッセージを1回だけ取り出す（MainActivity が定期更新で拾う）。 */
@@ -594,6 +652,11 @@ class CallService : Service() {
                 } catch (e2: Exception) {
                     // 止めるものが無いだけ
                 }
+                // 停止に失敗してもフラグは落とす。残すと次回入室で
+                // 「開始済み」と誤判定して前面サービスが始まらない。
+                isInCall = false
+                isSharing = false
+                isShareStarting = false
             }
         }
 

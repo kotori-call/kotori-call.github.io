@@ -186,6 +186,14 @@ impl H264Encoder {
         self.profile
     }
 
+    /// 次のフレームをキーフレーム（SPS/PPS+IDR）にする。
+    /// 後から入った相手・再接続した相手が静止画面でも復号できるよう、
+    /// 保持フレームの再送時に使う。
+    pub fn request_keyframe(&mut self) {
+        self.inner.force_intra_frame();
+        self.frames_since_keyframe = 0;
+    }
+
     /// BGRA フレームをプロファイル寸法へ縮小して Annex B の H.264 にする。
     /// スキップされたフレームは空Vecを返す。
     pub fn encode_bgra(&mut self, bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {

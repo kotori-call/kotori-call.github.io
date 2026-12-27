@@ -57,9 +57,10 @@ const PING_INTERVAL: Duration = Duration::from_secs(15);
 const RX_TIMEOUT: Duration = Duration::from_secs(30);
 const CONNACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// presence heartbeat（3秒）が途絶えた相手を退出とみなすまで。
-const PRESENCE_STALE: Duration = Duration::from_secs(45);
-/// 人数判定で「在室」と数える freshness（heartbeat 3秒の数回分）。
-const CAPACITY_FRESH: Duration = Duration::from_secs(20);
+/// 45秒だと退出した相手が長く残って見えるため、heartbeat 5回分の15秒。
+const PRESENCE_STALE: Duration = Duration::from_secs(15);
+/// 人数判定で「在室」と数える freshness（heartbeat 3秒の5回分）。
+const CAPACITY_FRESH: Duration = Duration::from_secs(15);
 /// 入室 claim 後に他人の claim が届くのを待つ再確認期間。
 const CLAIM_RECHECK: Duration = Duration::from_millis(1500);
 /// retained presence を集める猶予（購読後）。

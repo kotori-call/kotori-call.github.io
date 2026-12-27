@@ -49,6 +49,12 @@ object NativeBridge {
     /** Rust側で入室中か。サーバー切断時にUIを未接続へ戻す同期用。 */
     external fun isJoined(): Boolean
 
+    /** NO INPUT SIGNAL を出すべきか（判定は Rust 側。静止画面では false）。 */
+    external fun noInputSignal(): Boolean
+
+    /** 画面スロット持ち主の世代。変わったら古い画面（残像）を消す。 */
+    external fun videoEpoch(): Long
+
     /** 最新の相手画面RGBA。新しいフレームが無ければ null。寸法は videoWidth/Height。 */
     external fun pollVideoFrame(): ByteArray?
 

@@ -107,6 +107,10 @@ const MAX_PCM_SAMPLES: usize = 48_000 / 2;
 const MAX_PCM_BUFFER_SAMPLES: usize = media::OPUS_FRAME_SAMPLES * 10;
 /// 画面フレームの寸法上限（8K）。
 const MAX_SCREEN_PIXELS: u64 = 7680 * 4320;
+/// 共有中に新しいフレームが来ない（静止画面）とき、保持フレームを
+/// 再送する間隔。受信側が「映像が止まった」と誤判定しないためと、
+/// 後から入った相手へキーフレームを届けるため（1〜2秒間隔）。
+const SCREEN_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(1_200);
 
 enum Command {
     SetMuted(bool),
@@ -116,7 +120,8 @@ enum Command {
         generation: u64,
     },
     ScreenBgra {
-        data: Vec<u8>,
+        // 保持フレーム再送用に参照共有する（毎フレームのコピーを避ける）。
+        data: Arc<Vec<u8>>,
         width: u32,
         height: u32,
         generation: u64,
@@ -207,7 +212,7 @@ impl CallHandle {
         }
         let generation = self.gate.screen_generation.load(Ordering::SeqCst);
         let _ = self.cmd.try_send(Command::ScreenBgra {
-            data,
+            data: Arc::new(data),
             width,
             height,
             generation,
@@ -340,6 +345,14 @@ async fn run_actor(
     let mut self_speaking = SpeakingDetector::new();
     let mut pcm_buffer: Vec<i16> = Vec::new();
     let mut h264_enc: Option<H264Encoder> = None;
+    // 静止画面対策: 最後に受け取った画面フレームを保持し、共有中は
+    // 定期的に再送する（Android の MediaProjection や Windows の
+    // キャプチャは画面が変わらないとフレームを出さないため、そのままだと
+    // 受信側が数秒で NO INPUT SIGNAL にしてしまう）。
+    let mut retained_screen: Option<(Arc<Vec<u8>>, u32, u32)> = None;
+    let mut last_screen_sent_at: Option<Instant> = None;
+    // 後入り・再接続した相手向けに次フレームをキーフレームにする。
+    let mut screen_keyframe_needed = false;
     let mut last_level_at = Instant::now() - Duration::from_secs(1);
     let mut attempt: u32 = 0;
 
@@ -394,7 +407,7 @@ async fn run_actor(
             disconnected: disconnected_tx,
         };
         // 半開き検出・ゲート同期用の定期 tick。
-        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
         tick.tick().await;
         let mut join_rejected = false;
         let mut leave_requested = false;
@@ -415,12 +428,26 @@ async fn run_actor(
             let gate_sharing = gate.sharing.load(Ordering::SeqCst);
             if gate_sharing != sharing {
                 sharing = gate_sharing;
+                if sharing {
+                    screen_keyframe_needed = true;
+                } else {
+                    retained_screen = None;
+                    last_screen_sent_at = None;
+                    screen_keyframe_needed = false;
+                }
                 if let Ok(profile) = gate.sharing_profile.lock() {
                     pacer.set_profile(*profile);
                 }
                 if let Some(msg) = session.set_sharing(sharing) {
                     let _ = out_tx.try_send(msg);
                 }
+            }
+            // 再接続待ちの間に共有が止められた場合も保持フレームを残さない
+            // （再開時に古い画面を送り直さないため）。
+            if !sharing && retained_screen.is_some() {
+                retained_screen = None;
+                last_screen_sent_at = None;
+                screen_keyframe_needed = false;
             }
             if gate.leave.load(Ordering::SeqCst) {
                 leave_requested = true;
@@ -467,6 +494,17 @@ async fn run_actor(
                         eprintln!("[client] server msg: {msg:?}");
                     }
                     for action in session.handle(msg) {
+                        // 共有中に相手が増えたら、保持フレームを
+                        // キーフレームで送り直して静止画面でも見えるようにする。
+                        if sharing
+                            && matches!(
+                                action,
+                                SessionAction::PeerJoined { .. }
+                                    | SessionAction::CreateOffer { .. }
+                            )
+                        {
+                            screen_keyframe_needed = true;
+                        }
                         handle_action(
                             action, &api, &config, &mut peers, &ice_tx, &notify, &events, &out_tx,
                         ).await;
@@ -478,6 +516,11 @@ async fn run_actor(
                     let _ = out_tx.try_send(msg);
                 }
                 Some(peer_id) = connected_rx.recv() => {
+                    if sharing {
+                        // 接続が張れた相手（後入り・再接続）へ
+                        // キーフレームを届け直す。
+                        screen_keyframe_needed = true;
+                    }
                     if let Some(peer) = peers.get_mut(&peer_id) {
                         peer.restart_attempts = 0;
                         peer.write_error_reported = false;
@@ -518,6 +561,32 @@ async fn run_actor(
                     for peer_id in targets {
                         maybe_restart(&peer_id, &mut peers, &events, &out_tx).await;
                     }
+                    // 静止画面の保持フレーム再送（1〜2秒間隔）。
+                    // 後入り者向けキーフレームが必要な時は間隔を待たない。
+                    if sharing && gate.sharing.load(Ordering::SeqCst) && !peers.is_empty() {
+                        let due = screen_keyframe_needed
+                            || last_screen_sent_at
+                                .map_or(true, |at| at.elapsed() >= SCREEN_KEEPALIVE_INTERVAL);
+                        if due {
+                            if let Some((data, width, height)) = retained_screen.clone() {
+                                if send_screen_frame(
+                                    &mut peers,
+                                    &mut h264_enc,
+                                    pacer.profile(),
+                                    &data,
+                                    width,
+                                    height,
+                                    screen_keyframe_needed,
+                                    &events,
+                                )
+                                .await
+                                {
+                                    last_screen_sent_at = Some(Instant::now());
+                                    screen_keyframe_needed = false;
+                                }
+                            }
+                        }
+                    }
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
@@ -536,6 +605,13 @@ async fn run_actor(
                         }
                         Some(Command::SetSharing(s, profile)) => {
                             sharing = s;
+                            if s {
+                                screen_keyframe_needed = true;
+                            } else {
+                                retained_screen = None;
+                                last_screen_sent_at = None;
+                                screen_keyframe_needed = false;
+                            }
                             pacer.set_profile(profile);
                             if s && h264_enc.as_ref().map(|e| e.profile()) != Some(pacer.profile()) {
                                 h264_enc = H264Encoder::new(pacer.profile()).ok();
@@ -597,37 +673,29 @@ async fn run_actor(
                             if !sharing
                                 || !gate.sharing.load(Ordering::SeqCst)
                                 || generation != gate.screen_generation.load(Ordering::SeqCst)
-                                || peers.is_empty()
                             { continue; }
+                            // 相手がいない間も保持しておく（後入り者へ
+                            // キーフレームで送り直すため）。参照共有なので
+                            // 毎フレームのコピーは起きない。
+                            retained_screen = Some((data.clone(), width, height));
+                            if peers.is_empty() { continue; }
                             if !pacer.should_send(Instant::now()) { continue; }
-                            if h264_enc.as_ref().map(|e| e.profile()) != Some(pacer.profile()) {
-                                h264_enc = H264Encoder::new(pacer.profile()).ok();
-                            }
-                            let Some(enc) = h264_enc.as_mut() else { continue };
-                            match enc.encode_bgra(&data, width, height) {
-                                Ok(annexb) if !annexb.is_empty()
-                                    && gate.sharing.load(Ordering::SeqCst)
-                                    && generation == gate.screen_generation.load(Ordering::SeqCst) => {
-                                    let sample = webrtc::media::Sample {
-                                        data: bytes::Bytes::from(annexb),
-                                        duration: Duration::from_secs_f64(
-                                            1.0 / pacer.profile().max_fps as f64,
-                                        ),
-                                        ..Default::default()
-                                    };
-                                    for peer in peers.values_mut() {
-                                        if let Err(e) = peer.video_track.write_sample(&sample).await {
-                                            if !peer.write_error_reported {
-                                                peer.write_error_reported = true;
-                                                let _ = events.try_send(CallEvent::Error(format!(
-                                                    "画面送信エラー: {e}"
-                                                )));
-                                            }
-                                        }
-                                    }
-                                }
-                                Ok(_) => {}
-                                Err(e) => { let _ = events.try_send(CallEvent::Error(e)); }
+                            if send_screen_frame(
+                                &mut peers,
+                                &mut h264_enc,
+                                pacer.profile(),
+                                &data,
+                                width,
+                                height,
+                                screen_keyframe_needed,
+                                &events,
+                            )
+                            .await
+                                && gate.sharing.load(Ordering::SeqCst)
+                                && generation == gate.screen_generation.load(Ordering::SeqCst)
+                            {
+                                last_screen_sent_at = Some(Instant::now());
+                                screen_keyframe_needed = false;
                             }
                         }
                         Some(Command::Leave) | None => {
@@ -684,6 +752,54 @@ async fn run_actor(
     }
 
     let _ = events.try_send(CallEvent::Disconnected);
+}
+
+/// 画面フレームをエンコードして全ピアへ送る。送れたら true。
+/// `force_keyframe` の時はキーフレーム（SPS/PPS+IDR）にする
+/// （後入り・再接続した相手が静止画面でも復号できるように）。
+#[allow(clippy::too_many_arguments)]
+async fn send_screen_frame(
+    peers: &mut HashMap<PeerId, PeerConn>,
+    h264_enc: &mut Option<H264Encoder>,
+    profile: ScreenShareProfile,
+    data: &[u8],
+    width: u32,
+    height: u32,
+    force_keyframe: bool,
+    events: &mpsc::Sender<CallEvent>,
+) -> bool {
+    if h264_enc.as_ref().map(|e| e.profile()) != Some(profile) {
+        *h264_enc = H264Encoder::new(profile).ok();
+    }
+    let Some(enc) = h264_enc.as_mut() else {
+        return false;
+    };
+    if force_keyframe {
+        enc.request_keyframe();
+    }
+    match enc.encode_bgra(data, width, height) {
+        Ok(annexb) if !annexb.is_empty() => {
+            let sample = webrtc::media::Sample {
+                data: bytes::Bytes::from(annexb),
+                duration: Duration::from_secs_f64(1.0 / profile.max_fps as f64),
+                ..Default::default()
+            };
+            for peer in peers.values_mut() {
+                if let Err(e) = peer.video_track.write_sample(&sample).await {
+                    if !peer.write_error_reported {
+                        peer.write_error_reported = true;
+                        let _ = events.try_send(CallEvent::Error(format!("画面送信エラー: {e}")));
+                    }
+                }
+            }
+            true
+        }
+        Ok(_) => false,
+        Err(e) => {
+            let _ = events.try_send(CallEvent::Error(e));
+            false
+        }
+    }
 }
 
 /// ICE が失敗／長時間 Disconnected のピアを張り直す。
@@ -1502,6 +1618,13 @@ mod tests {
         );
         assert!(html.contains("notice(\"\"); // 成功したらエラー表示は消す"));
         assert!(html.contains("画面共有はキャンセルしたよ"));
+        // シグナル競合対策: 相手ごとの直列化と ICE 候補の保留。
+        assert!(html.contains("signalChains"), "シグナル直列化が無い");
+        assert!(html.contains("pendingIce"), "ICE候補の保留が無い");
+        assert!(html.contains("flushPendingIce"));
+        // 静止画面で NO INPUT SIGNAL にしない・presence stale は15秒。
+        assert!(!html.contains("45000"), "presence stale が45秒のまま");
+        assert!(html.contains("const live=p.info.sharing&&hasFrame;"));
     }
 
     #[test]

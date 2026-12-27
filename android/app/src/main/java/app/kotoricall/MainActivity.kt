@@ -83,8 +83,14 @@ class MainActivity : Activity() {
     private var remoteDragPointerId = MotionEvent.INVALID_POINTER_ID
     private var remoteDragLastX = 0f
     private var remoteDragLastY = 0f
-    private var lastRemoteFrameMs: Long = 0L
-    private var everShared: Boolean = false
+    /** 画面スロット世代の前回値。変わったら古い相手画面を消す。 */
+    private var lastVideoEpoch: Long = -1L
+    /** 接続中のキャンセル要求。入室スレッド完了時に退出へ回す。 */
+    @Volatile private var joinCancelRequested = false
+    /** 部屋作成失敗時に戻す前の招待情報（失敗で前の招待を消さない）。 */
+    private var pendingRestoreServer: String? = null
+    private var pendingRestoreCode: String? = null
+    private var pendingRestoreLabel: String? = null
     private lateinit var tailscaleLabel: TextView
     private lateinit var tailscaleButton: Button
     /** 権限エラー等のローカル案内。statusは定期更新で上書きされるので分ける。 */
@@ -642,13 +648,15 @@ class MainActivity : Activity() {
         // 戻さないと「退出」を押すまで再入室できないまま固まる。
         if (joined && !joining && !leaving && !NativeBridge.isJoined()) {
             joined = false
-            muted = false
+            // ミュート状態は再入室でも保持する（勝手に解除しない）。
             stopAudioThreads()
             CallService.stopCall(this)
             shareStopPending = false
             roomCodeLabel.text = ""
             remoteView.setImageBitmap(null)
             remoteBitmap = null
+            noSignalView.visibility = View.GONE
+            lastVideoEpoch = -1L
             resetRemoteZoom()
             toast("切断されました")
         }
@@ -673,17 +681,27 @@ class MainActivity : Activity() {
         }
         if (CallService.isSharing) {
             shareStartDeadlineMs = 0L
+            // 共有が始まったら前回の共有失敗表示は消す。
+            if (localMessage.text.contains("画面共有")) {
+                localMessage.text = ""
+            }
         }
         // ルームコード入力で招待コピーの有効/無効が追従するよう毎回更新する
         updateButtons()
         status.text = NativeBridge.statusText()
 
-        // 共有停止・映像が来ていない時は NO INPUT SIGNAL（残像を出さない）
-        if (joined && everShared &&
-            SystemClock.uptimeMillis() - lastRemoteFrameMs > 3000L
-        ) {
-            noSignalView.visibility = View.VISIBLE
+        // 画面スロットの持ち主が変わったら古い画面（残像）を消す。
+        val epoch = NativeBridge.videoEpoch()
+        if (epoch != lastVideoEpoch) {
+            lastVideoEpoch = epoch
+            remoteView.setImageBitmap(null)
+            remoteBitmap = null
+            resetRemoteZoom()
         }
+        // NO INPUT SIGNAL の要否は Rust 側判定（共有中・静止画面では
+        // 出さず、未共有時も出さない。共有停止後だけ出す）。
+        noSignalView.visibility =
+            if (joined && NativeBridge.noInputSignal()) View.VISIBLE else View.GONE
         val frame = NativeBridge.pollVideoFrame() ?: return
         val width = NativeBridge.videoWidth()
         val height = NativeBridge.videoHeight()
@@ -700,17 +718,24 @@ class MainActivity : Activity() {
         // ARGB_8888 のメモリ配置は R,G,B,A なので RGBA をそのまま流し込める
         bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frame))
         remoteView.invalidate()
-        lastRemoteFrameMs = SystemClock.uptimeMillis()
-        everShared = true
         noSignalView.visibility = View.GONE
     }
 
     private fun updateButtons() {
         createButton.isEnabled = nativeOk && !joined && !joining && !leaving
-        // 招待コピーは入室中（部屋を作った直後）にも使うので無効化しない。
-        copyButton.isEnabled = normalizeRoomCode(roomInput.text.toString()).length >= 4
+        // 招待コピーは入室成功後のみ（入室前のコードを招待として
+        // 送ってしまう事故を防ぐ）。
+        copyButton.isEnabled = joined &&
+            normalizeRoomCode(roomInput.text.toString()).length >= 4
         joinButton.isEnabled = nativeOk && !joined && !joining && !leaving
-        leaveButton.isEnabled = nativeOk && joined && !leaving
+        // 接続中もキャンセルできるようにする。
+        leaveButton.isEnabled = nativeOk && (joined || joining) && !leaving &&
+            !joinCancelRequested
+        leaveButton.text = when {
+            joinCancelRequested -> "キャンセル中…"
+            joining && !joined -> "キャンセル"
+            else -> "退出"
+        }
         muteButton.isEnabled = nativeOk && joined && !leaving
         muteButton.text = if (muted) "ミュート解除" else "ミュート"
         speakerButton.isEnabled = nativeOk && joined && !leaving
@@ -768,9 +793,23 @@ class MainActivity : Activity() {
         return false
     }
 
+    /**
+     * 表示名を確定する。空欄は「テスト」、32文字超は null（エラー表示済み）。
+     * 招待情報を上書きする前に呼ぶこと（失敗で前の招待を消さないため）。
+     */
+    private fun validatedDisplayName(): String? {
+        val name = nameInput.text.toString().trim().ifEmpty { "テスト" }
+        if (name.codePointCount(0, name.length) > 32) {
+            localMessage.text = "⚠ 表示名は1〜32文字で入れてね（空欄なら「テスト」になるよ）"
+            toast("表示名が長すぎます")
+            return null
+        }
+        return name
+    }
+
     /** 部屋を作る: 秘密コードを生成し、ログイン不要モードでそのまま入室する。 */
     private fun onCreateClicked() {
-        serverInput.setText(PUBLIC_SIGNALING_URL)
+        if (validatedDisplayName() == null) return
         if (!ensureCallPermissions()) {
             pendingCreate = true
             return
@@ -780,12 +819,27 @@ class MainActivity : Activity() {
 
     private fun createRoom() {
         if (!nativeOk || joined || joining || leaving) return
+        if (validatedDisplayName() == null) return
+        // 失敗したら前の招待情報へ戻せるよう控えておく。
+        pendingRestoreServer = serverInput.text.toString()
+        pendingRestoreCode = roomInput.text.toString()
+        pendingRestoreLabel = roomCodeLabel.text.toString()
+        serverInput.setText(PUBLIC_SIGNALING_URL)
         val code = NativeBridge.generateRoomCode()
         roomInput.setText(code)
-        roomCodeLabel.text = code
-        // 招待文のコピーと「コピーしました」表示は入室成功後にする。
-        // 先にコピー済みに見せると、入室失敗時に使えない招待を送ってしまう。
+        // コード表示・招待文コピーは入室成功後にする。先に見せると
+        // 入室失敗時に使えない招待を送ってしまう。
         joinRoom(createdRoom = true)
+    }
+
+    /** 部屋作成に失敗した時、前の招待情報へ戻す。 */
+    private fun restorePendingInvite() {
+        pendingRestoreServer?.let { serverInput.setText(it) }
+        pendingRestoreCode?.let { roomInput.setText(it) }
+        pendingRestoreLabel?.let { roomCodeLabel.text = it }
+        pendingRestoreServer = null
+        pendingRestoreCode = null
+        pendingRestoreLabel = null
     }
 
     private fun onCopyClicked() {
@@ -875,6 +929,7 @@ class MainActivity : Activity() {
             toast("ルームコードを入力してください")
             return
         }
+        if (validatedDisplayName() == null) return
         if (!ensureCallPermissions()) {
             pendingCreate = false
             return
@@ -887,8 +942,12 @@ class MainActivity : Activity() {
         val serverUrl = serverInput.text.toString().trim()
         val roomCode = normalizeRoomCode(roomInput.text.toString())
         roomInput.setText(roomCode)
-        val displayName = nameInput.text.toString().trim().ifEmpty { "テスト" }
+        val displayName = validatedDisplayName() ?: run {
+            if (createdRoom) restorePendingInvite()
+            return
+        }
         joining = true
+        joinCancelRequested = false
         updateButtons()
         // 音声のみ通話でも前面サービス（microphone）を入室時から開始する。
         // 接続待ちの間に画面を閉じられてもプロセスとマイクを守るため、
@@ -911,6 +970,19 @@ class MainActivity : Activity() {
                     }
                     return@runOnUiThread
                 }
+                if (joinCancelRequested) {
+                    // 接続中のキャンセル: 入室できていても即退出する。
+                    joinCancelRequested = false
+                    joined = false
+                    CallService.stopCall(this)
+                    if (ok) {
+                        Thread { NativeBridge.leaveRoom() }.start()
+                    }
+                    if (createdRoom) restorePendingInvite()
+                    localMessage.text = "接続をキャンセルしました"
+                    updateButtons()
+                    return@runOnUiThread
+                }
                 joined = ok
                 if (ok) {
                     // 前面サービスの開始失敗警告は入室成功で消さない。
@@ -918,8 +990,17 @@ class MainActivity : Activity() {
                         localMessage.text = ""
                     }
                     roomCodeLabel.text = roomCode
-                    muted = false
-                    NativeBridge.setMuted(false)
+                    pendingRestoreServer = null
+                    pendingRestoreCode = null
+                    pendingRestoreLabel = null
+                    // ミュート状態は再入室でも保持する。
+                    NativeBridge.setMuted(muted)
+                    // NO INPUT SIGNAL 状態を入室ごとにリセットする。
+                    remoteView.setImageBitmap(null)
+                    remoteBitmap = null
+                    noSignalView.visibility = View.GONE
+                    lastVideoEpoch = NativeBridge.videoEpoch()
+                    resetRemoteZoom()
                     startAudioThreads()
                     if (createdRoom) {
                         // 入室できてから初めて招待文をコピー済みにする。
@@ -929,8 +1010,9 @@ class MainActivity : Activity() {
                 } else {
                     CallService.stopCall(this)
                     if (createdRoom) {
-                        // 部屋を作れなかったのに「招待コピー済み」に見せない。
-                        roomCodeLabel.text = ""
+                        // 部屋を作れなかったら前の招待情報へ戻す
+                        // （使えない新しい招待を見せない）。
+                        restorePendingInvite()
                         localMessage.text =
                             "⚠ 部屋を作れませんでした。招待文はコピーしていません。もう一度「部屋を作る」を押してね"
                     } else {
@@ -944,10 +1026,20 @@ class MainActivity : Activity() {
     }
 
     private fun onLeaveClicked() {
+        if (joining && !joined) {
+            // 接続中のキャンセル。入室処理は Rust 側で直列化されている
+            // ので、完了後に即退出する（leaveRoom はその完了を待つ）。
+            if (joinCancelRequested) return
+            joinCancelRequested = true
+            localMessage.text = "接続をキャンセルしています…"
+            updateButtons()
+            Thread { NativeBridge.leaveRoom() }.start()
+            return
+        }
         if (!joined || leaving) return
         joined = false
         leaving = true
-        muted = false
+        // ミュート状態は次回入室でも保持する。
         stopAudioThreads()
         // 退出で前面サービスも止める（共有中でも一緒に止まる）。
         CallService.stopCall(this)
@@ -956,6 +1048,8 @@ class MainActivity : Activity() {
         roomCodeLabel.text = ""
         remoteView.setImageBitmap(null)
         remoteBitmap = null
+        noSignalView.visibility = View.GONE
+        lastVideoEpoch = -1L
         resetRemoteZoom()
         updateButtons()
         // 退出完了まで再入室を止める（先に再入室すると、遅れて終わる
@@ -1005,6 +1099,10 @@ class MainActivity : Activity() {
         if (requestCode != REQ_CAPTURE) return
         shareConsentPending = false
         if (resultCode == RESULT_OK && data != null && joined && !leaving) {
+            // 許可が下りたら前回の共有エラー表示は消す。
+            if (localMessage.text.contains("画面共有")) {
+                localMessage.text = ""
+            }
             // 同意結果は前面サービスへ渡し、サービス側で VirtualDisplay を作る。
             // 開始失敗はサービス側から consumeError 経由で UI に出る。
             shareStartDeadlineMs = SystemClock.uptimeMillis() + SHARE_START_TIMEOUT_MS
@@ -1035,6 +1133,9 @@ class MainActivity : Activity() {
                 checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
                 PackageManager.PERMISSION_GRANTED
             if (granted && pendingBluetoothRoute && audioActive) {
+                if (localMessage.text.contains("Bluetooth")) {
+                    localMessage.text = ""
+                }
                 applyAudioRoute()
             } else if (!granted) {
                 speakerOn = true
@@ -1054,6 +1155,10 @@ class MainActivity : Activity() {
             val create = pendingCreate
             pendingCreate = false
             if (micGranted) {
+                // 許可が下りたら前回のマイクエラー表示は消す。
+                if (localMessage.text.contains("マイク")) {
+                    localMessage.text = ""
+                }
                 // 通知だけ拒否されても通話は始める（通知が出ない旨だけ伝える）。
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=

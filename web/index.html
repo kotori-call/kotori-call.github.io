@@ -117,9 +117,22 @@ function fillRandom(bytes){
   try{if(window.crypto&&crypto.getRandomValues){crypto.getRandomValues(bytes);return;}}catch(e){}
   for(var i=0;i<bytes.length;i++)bytes[i]=Math.floor(Math.random()*256);
 }
+var playRetryEls=new Set();
 function safePlay(el){
-  try{var r=el.play();if(r&&r.catch)r.catch(function(){});}catch(e){}
+  try{
+    var r=el.play();
+    if(r&&r.catch)r.catch(function(){playRetryEls.add(el);});
+    else playRetryEls.delete(el);
+  }catch(e){playRetryEls.add(el);}
 }
+// 自動再生がブロックされた音声・映像は、次のタップ/クリックで再試行する
+["pointerdown","click","keydown"].forEach(function(ev){
+  document.addEventListener(ev,function(){
+    if(!playRetryEls.size)return;
+    var els=[...playRetryEls]; playRetryEls.clear();
+    els.forEach(function(el){safePlay(el);});
+  },true);
+});
 function safeReplaceTrack(sender,track){
   try{
     if(!sender||!sender.replaceTrack)return Promise.resolve();
@@ -319,7 +332,7 @@ class MqttSignaling{
   }
   freshOthers(){
     return [...this.peers.values()]
-      .filter(e=>Date.now()-e.lastSeen<=20000)
+      .filter(e=>Date.now()-e.lastSeen<=15000)
       .map(e=>[e.info.peer_id,e.joinedAtMs])
       .sort((a,b)=>a[1]-b[1]||(a[0]<b[0]?-1:1));
   }
@@ -362,7 +375,7 @@ class MqttSignaling{
   pruneStale(){
     const now=Date.now();
     for(const [id,e] of this.peers){
-      if(now-e.lastSeen>45000){
+      if(now-e.lastSeen>15000){ // heartbeat 3秒の5回分で退出扱い
         this.peers.delete(id);
         this.pending=this.pending.filter(p=>p.from!==id);
         if(this.joined)this.h.onPeerLeft(id);
@@ -417,6 +430,9 @@ const state={
   peers:new Map(), // id -> {info,pc,audioEl,videoEl,li,analyser,restartAttempts,isOfferer}
   micStream:null,micTrack:null,screenStream:null,screenTrack:null,
   muted:false,sharing:false,joined:false,leaving:false,reconnectAttempt:0,reconnectTimer:null,
+  entering:false,shareStarting:false,connectGen:0,everJoined:false,fatalJoinError:null,lastErrorMsg:null,
+  iceExpiresAt:0,
+  creatingPeers:new Map(),signalChains:new Map(),
   audioCtx:null,dummyAudioCtx:null,ice:null
 };
 
@@ -430,10 +446,24 @@ async function ensureMic(){
     state.micTrack=state.micStream.getAudioTracks()[0];
     state.micTrack.enabled=!state.muted;
     $("micState").textContent="🎙 マイクOK";
+    notice(""); // マイクが使えるようになったら古いエラーは消す
     startMeter(state.micStream,$("micMeter"));
     return true;
   }catch(e){
-    $("micState").textContent="マイクが使えないよ（聞く専門で入るね）。ブラウザの設定でマイクを許可するか、Chromeを更新してね。理由: "+(e&&e.message?e.message:e);
+    const byName={
+      NotAllowedError:"マイクの許可が拒否されてるよ。アドレスバーの鍵マーク（またはブラウザの設定）からマイクを「許可」にして、もう一度試してね",
+      PermissionDeniedError:"マイクの許可が拒否されてるよ。ブラウザの設定からマイクを「許可」にしてね",
+      NotFoundError:"マイクが見つからないよ。マイク付きイヤホン等を繋いでからもう一度試してね",
+      DevicesNotFoundError:"マイクが見つからないよ。マイク付きイヤホン等を繋いでからもう一度試してね",
+      NotReadableError:"マイクを他のアプリが使ってるみたい。そのアプリを閉じてからもう一度試してね",
+      TrackStartError:"マイクを他のアプリが使ってるみたい。そのアプリを閉じてからもう一度試してね",
+      OverconstrainedError:"この端末のマイク設定に対応できなかったよ。Chromeを更新して試してね",
+      SecurityError:"このページではマイクが許可されてないよ。httpsのページで開いてね",
+      AbortError:"マイクの開始が中断されたよ。もう一度試してね",
+      NotSupportedError:"このブラウザはマイク取得に対応してないよ。Chromeを更新してね"
+    };
+    const guide=(e&&byName[e.name])||("ブラウザの設定でマイクを許可するか、Chromeを更新してね。理由: "+(e&&e.message?e.message:e));
+    $("micState").textContent="マイクが使えないよ（聞く専門で入るね）。"+guide;
     return false;
   }
 }
@@ -460,14 +490,20 @@ function startMeter(stream,el){
 setInterval(()=>{ // 発話表示＋NO INPUT SIGNAL判定
   for(const p of state.peers.values()){
     if(p.li)p.li.classList.toggle("speaking",!p.info.muted&&levelOf(p.analyser)>0.03);
+    if(p.figure)p.figure.classList.toggle("hidden",!(p.info.sharing||p.everShared));
     if(p.videoEl&&p.noSignal){
       const v=p.videoEl;
       if(v.currentTime!==p.lastVideoTime){p.lastVideoTime=v.currentTime;p.lastFrameAt=Date.now();}
-      const live=p.info.sharing&&p.videoTrack&&p.videoTrack.readyState==="live"
-        &&!p.videoTrack.muted&&v.readyState>=2&&Date.now()-p.lastFrameAt<2000;
-      p.noSignal.classList.toggle("hidden",!!live);
-      // 共有終了・映像トラック終了時はズームを戻す（一時的なフレーム停滞では戻さない）
-      if((!p.info.sharing||!p.videoTrack||p.videoTrack.readyState!=="live"||p.videoTrack.muted)&&p.resetZoom)p.resetZoom();
+      if(p.info.sharing)p.everShared=true;
+      // 共有中は静止画面でも最後のフレームを出し続ける（フレームが
+      // 来ない・トラックが muted になっただけで NO INPUT SIGNAL に
+      // しない）。出すのは「共有中だがまだ映像なし」か「共有停止後」
+      // だけで、未共有の相手には出さない。
+      const hasFrame=p.lastFrameAt>0;
+      const live=p.info.sharing&&hasFrame;
+      p.noSignal.classList.toggle("hidden",!!live||(!p.info.sharing&&!p.everShared));
+      // 共有終了時はズームを戻す（一時的なフレーム停滞では戻さない）
+      if(!p.info.sharing&&p.resetZoom)p.resetZoom();
       if(p.clampZoom)p.clampZoom(); // リサイズ時も枠内に収める
     }
   }
@@ -603,12 +639,28 @@ function dummyAudioTrack(){
   }catch(e){return null;}
 }
 
-async function createPeer(info){
+function createPeer(info){
+  // 入室・相手入室・シグナル到着が競合しても PeerConnection を
+  // 二重に作らない（作成中の Promise を共有する）。
+  if(state.peers.has(info.peer_id))return Promise.resolve(state.peers.get(info.peer_id));
+  if(state.creatingPeers.has(info.peer_id))return state.creatingPeers.get(info.peer_id);
+  const promise=createPeerInternal(info)
+    .catch(e=>{
+      // 作成途中で失敗したらゾンビpeer（枠・PC）を残さない
+      if(state.peers.has(info.peer_id))removePeer(info.peer_id);
+      throw e;
+    })
+    .finally(()=>state.creatingPeers.delete(info.peer_id));
+  state.creatingPeers.set(info.peer_id,promise);
+  return promise;
+}
+async function createPeerInternal(info){
   if(state.peers.has(info.peer_id))return state.peers.get(info.peer_id);
   var PC=window.RTCPeerConnection||window.webkitRTCPeerConnection;
   if(!PC)throw new Error("このブラウザは通話（WebRTC）に対応してないよ。Chromeを更新してね");
   const pc=new PC({iceServers:state.ice});
-  const peer={info,pc,isOfferer:state.myId<info.peer_id,restartAttempts:0,analyser:null,dummyTracks:[]};
+  const peer={info,pc,isOfferer:state.myId<info.peer_id,restartAttempts:0,analyser:null,dummyTracks:[],
+    pendingIce:[],everShared:!!info.sharing};
   state.peers.set(info.peer_id,peer);
   // 音声・画面の送受信枠を最初から用意（共有開始は replaceTrack で済む）。
   // 実トラックが無い枠にはダミーを付けて SSRC を宣言する（上記コメント参照）。
@@ -662,11 +714,11 @@ async function createPeer(info){
   cap.textContent=info.display_name+" の画面（ピンチ／ホイールでズーム、ドラッグで移動、ダブルタップ／ダブルクリックでリセット）";
   peer.frame.appendChild(peer.videoEl);peer.frame.appendChild(peer.noSignal);
   peer.figure.appendChild(peer.frame);peer.figure.appendChild(cap);
-  const zoom=attachZoom(peer.frame,peer.videoEl,()=>!!(peer.info.sharing&&peer.videoTrack
-    &&peer.videoTrack.readyState==="live"&&!peer.videoTrack.muted&&peer.videoEl.readyState>=2));
+  const zoom=attachZoom(peer.frame,peer.videoEl,()=>!!(peer.info.sharing&&peer.lastFrameAt>0));
   peer.resetZoom=zoom.reset; peer.clampZoom=zoom.clamp;
   $("videos").appendChild(peer.figure);
   peer.lastVideoTime=-1; peer.lastFrameAt=0;
+  if(!info.sharing)peer.figure.classList.add("hidden"); // 未共有時は枠自体を出さない
   pc.ontrack=ev=>{
     try{ev.receiver.playoutDelayHint=0;}catch(e){}
     try{ev.receiver.jitterBufferTarget=0;}catch(e){}
@@ -700,7 +752,22 @@ async function offerTo(peer,iceRestart){
     state.sig.sendSignal(peer.info.peer_id,{kind:"offer",sdp:offer.sdp});
   }catch(e){notice("接続の準備に失敗したよ: "+e.message);}
 }
-async function handleSignal(from,payload){
+function handleSignal(from,payload){
+  // 相手ごとに直列化する。offer/answer の setRemoteDescription より
+  // 先に ICE 候補を addIceCandidate すると失敗して候補が落ち、
+  // 接続できなくなる競合を防ぐ（候補は remote 設定まで保留する）。
+  const prev=state.signalChains.get(from)||Promise.resolve();
+  const next=prev.then(()=>handleSignalSerial(from,payload)).catch(()=>{});
+  state.signalChains.set(from,next);
+  return next;
+}
+async function flushPendingIce(peer){
+  const queued=peer.pendingIce.splice(0);
+  for(const cand of queued){
+    try{await peer.pc.addIceCandidate(cand);}catch(e){/* 古い候補は無視 */}
+  }
+}
+async function handleSignalSerial(from,payload){
   let peer=state.peers.get(from);
   if(!peer){
     const info=state.sig&&(state.sig.peers.get(from)||{}).info;
@@ -709,15 +776,30 @@ async function handleSignal(from,payload){
   }
   try{
     if(payload.kind==="offer"){
+      // 同時 offer（glare）: offer 側でない方（polite）は自分の
+      // offer を巻き戻して相手を受け入れ、offer 側は相手を無視する。
+      const collision=peer.pc.signalingState!=="stable";
+      if(collision&&peer.isOfferer)return;
+      if(collision){
+        try{await peer.pc.setLocalDescription({type:"rollback"});}catch(e){}
+      }
       await peer.pc.setRemoteDescription({type:"offer",sdp:payload.sdp});
+      await flushPendingIce(peer);
       const answer=await peer.pc.createAnswer();
       await peer.pc.setLocalDescription(answer);
-      state.sig.sendSignal(from,{kind:"answer",sdp:answer.sdp});
+      if(state.sig)state.sig.sendSignal(from,{kind:"answer",sdp:answer.sdp});
     }else if(payload.kind==="answer"){
+      if(peer.pc.signalingState==="stable")return; // 古い answer
       await peer.pc.setRemoteDescription({type:"answer",sdp:payload.sdp});
+      await flushPendingIce(peer);
     }else if(payload.kind==="ice_candidate"){
-      await peer.pc.addIceCandidate({candidate:payload.candidate,
-        sdpMid:payload.sdp_mid,sdpMLineIndex:payload.sdp_mline_index});
+      const cand={candidate:payload.candidate,
+        sdpMid:payload.sdp_mid,sdpMLineIndex:payload.sdp_mline_index};
+      if(!peer.pc.remoteDescription){
+        if(peer.pendingIce.length<128)peer.pendingIce.push(cand);
+      }else{
+        await peer.pc.addIceCandidate(cand);
+      }
     }
   }catch(e){/* 古い候補などは無視 */}
 }
@@ -726,62 +808,141 @@ function removePeer(id){
   try{p.pc.close();}catch(e){}
   for(const t of p.dummyTracks||[])try{t.stop();}catch(e){}
   if(p.figure)p.figure.remove();
-  state.peers.delete(id); renderPeers();
+  state.peers.delete(id);
+  state.signalChains.delete(id);
+  state.creatingPeers.delete(id);
+  renderPeers();
 }
 function clearPeers(){for(const id of [...state.peers.keys()])removePeer(id);}
 
+function validServerUrl(server){
+  // 不正な招待文のURLで部屋画面に取り残されないよう入室前に検証する
+  if(!/^(mqtts?|wss?):\/\//i.test(server||""))return false;
+  try{
+    const u=new URL(server.replace(/^mqtts:/i,"wss:").replace(/^mqtt:/i,"ws:"));
+    return !!u.hostname;
+  }catch(e){return false;}
+}
+function backToLobby(msg){
+  // 満員・拒否・接続失敗で部屋画面に取り残さずロビーへ戻す
+  clearTimeout(state.reconnectTimer);
+  clearPeers();
+  state.joined=false; state.sig=null; state.fatalJoinError=null;
+  if(state.sharing)stopShare();
+  $("room").classList.add("hidden");
+  $("lobby").classList.remove("hidden");
+  if(msg)notice(msg);
+}
 async function connect(){
-  state.ice=state.ice||await iceServers();
+  const gen=state.connectGen;
+  // TURN資格情報は24時間で期限切れ。再接続時は期限が近ければ作り直す。
+  if(!state.ice||Date.now()>state.iceExpiresAt-3600000){
+    state.ice=await iceServers();
+    state.iceExpiresAt=Date.now()+86400000;
+  }
+  if(gen!==state.connectGen)return; // 退出・再入室と競合したら古い接続は捨てる
   $("status").textContent=state.reconnectAttempt?"再接続中…":"接続中…";
-  state.sig=new MqttSignaling(state.server,state.code,state.name,{
+  let sig;
+  try{
+  sig=new MqttSignaling(state.server,state.code,state.name,{
     onJoined:async(myId,existing)=>{
-      state.myId=myId; state.joined=true; state.reconnectAttempt=0;
+      if(gen!==state.connectGen)return;
+      state.myId=myId; state.joined=true; state.everJoined=true; state.reconnectAttempt=0;
+      notice(""); // 接続できたら古いエラー表示は消す
+      state.lastErrorMsg=null;
       $("status").textContent="入室したよ🐦 招待文を友達に送ってね";
       state.sig.setMuted(state.muted); state.sig.setSharing(state.sharing);
       renderPeers();
-      for(const info of existing)await createPeer(info);
+      for(const info of existing){
+        try{await createPeer(info);}catch(e){notice("相手との接続準備に失敗したよ: "+(e&&e.message?e.message:e));}
+      }
     },
-    onPeerJoined:info=>createPeer(info),
-    onPeerLeft:id=>removePeer(id),
+    onPeerJoined:info=>{if(gen===state.connectGen)createPeer(info).catch(e=>notice("相手との接続準備に失敗したよ: "+(e&&e.message?e.message:e)));},
+    onPeerLeft:id=>{if(gen===state.connectGen)removePeer(id);},
     onPeerState:info=>{
+      if(gen!==state.connectGen)return;
       const p=state.peers.get(info.peer_id);
-      if(p){p.info=info;renderPeers();}
+      if(p){p.info=info;if(info.sharing)p.everShared=true;renderPeers();}
     },
-    onSignal:handleSignal,
-    onError:msg=>notice(msg),
+    onSignal:(from,payload)=>{if(gen===state.connectGen)handleSignal(from,payload);},
+    onError:msg=>{
+      if(gen!==state.connectGen)return;
+      notice(msg);
+      state.lastErrorMsg=msg;
+      // 入室前の拒否・満員・無応答は再接続を繰り返さずロビーへ戻す
+      if(!state.everJoined)state.fatalJoinError=msg;
+    },
     onClose:final=>{
+      if(gen!==state.connectGen)return; // 古い接続の切断で再接続しない
+      if(state.sig===sig)state.sig=null;
+      const fatal=state.fatalJoinError;
       clearPeers(); state.joined=false;
-      if(final||state.leaving)return;
+      if(state.leaving)return;
+      if(final||fatal||!state.everJoined){
+        backToLobby(fatal||state.lastErrorMsg||"接続が切れたよ。もう一度試してね");
+        return;
+      }
       const delays=[1,2,4,8,15];
       const wait=delays[Math.min(state.reconnectAttempt,delays.length-1)];
       state.reconnectAttempt++;
       $("status").textContent=`切断されたよ。${wait}秒後に自動で再接続するね`;
-      state.reconnectTimer=setTimeout(connect,wait*1000);
+      state.reconnectTimer=setTimeout(()=>{if(gen===state.connectGen)connect();},wait*1000);
     }
   });
+  }catch(e){
+    backToLobby("接続先URLが正しくないみたい。招待文を丸ごと貼り直してね");
+    return;
+  }
+  state.sig=sig;
 }
 
 async function enter(server,code){
+  // 入室・部屋作成の二重実行を防ぐ（連打・作成と入室の競合）。
+  if(state.entering||state.joined||state.sig)return;
   const name=$("name").value.trim()||"テスト";
   if([...name].length>32){notice("表示名を1〜32文字で入れてね");$("name").focus();return;}
-  notice("");
-  state.server=server; state.code=code; state.name=name;
-  state.leaving=false; state.reconnectAttempt=0;
-  await ensureMic();
-  $("lobby").classList.add("hidden");
-  $("room").classList.remove("hidden");
-  $("roomCode").textContent=code;
-  updateShareButton();
-  await connect();
+  if(!validServerUrl(server)){notice("接続先URLが正しくないみたい。招待文を丸ごと貼り直してね");return;}
+  if(!code){notice("ルームコードを読み取れなかったよ。招待文を丸ごと貼ってね");return;}
+  state.entering=true;
+  $("create").disabled=true; $("join").disabled=true;
+  try{
+    notice("");
+    state.server=server; state.code=code; state.name=name;
+    state.leaving=false; state.reconnectAttempt=0;
+    state.everJoined=false; state.fatalJoinError=null;
+    state.connectGen++;
+    // ミュート状態は再入室でも保持する（ボタン表示も合わせる）。
+    $("mute").textContent=state.muted?"🎙 ミュート解除":"🔇 ミュート";
+    await ensureMic();
+    if(state.leaving)return; // マイク確認中に退出されたら入室しない
+    $("lobby").classList.add("hidden");
+    $("room").classList.remove("hidden");
+    $("roomCode").textContent=code;
+    updateShareButton();
+    await connect();
+  }finally{
+    state.entering=false;
+    $("create").disabled=false; $("join").disabled=false;
+  }
 }
 function inviteText(){
   return `Kotori Callで話そう🐦 サーバー: ${state.server} ルームコード: ${state.code}`;
 }
 async function copyText(text,msg){
-  try{if(!(navigator.clipboard&&navigator.clipboard.writeText))throw new Error("no clipboard");await navigator.clipboard.writeText(text);notice(msg,true);}
-  catch(e){
+  try{
+    if(!(navigator.clipboard&&navigator.clipboard.writeText))throw new Error("no clipboard");
+    await navigator.clipboard.writeText(text);
+    notice(msg,true);
+    return true;
+  }catch(e){
     const ta=document.createElement("textarea");ta.value=text;document.body.appendChild(ta);
-    ta.select();document.execCommand("copy");ta.remove();notice(msg,true);
+    ta.select();
+    let ok=false;
+    try{ok=document.execCommand("copy");}catch(e2){}
+    ta.remove();
+    if(ok){notice(msg,true);return true;}
+    notice("コピーできなかったよ。表示されている招待文を長押し（または選択）して手でコピーしてね");
+    return false;
   }
 }
 function updateShareButton(){
@@ -807,7 +968,8 @@ $("copyLink").onclick=()=>{
 };
 $("mute").onclick=async()=>{
   if(!state.micTrack){await ensureMic();
-    for(const p of state.peers.values())safeReplaceTrack(p.audioSender,state.micTrack);}
+    if(state.micTrack)
+      for(const p of state.peers.values())safeReplaceTrack(p.audioSender,state.micTrack);}
   state.muted=!state.muted;
   if(state.micTrack)state.micTrack.enabled=!state.muted;
   $("mute").textContent=state.muted?"🎙 ミュート解除":"🔇 ミュート";
@@ -815,47 +977,78 @@ $("mute").onclick=async()=>{
   renderPeers();
 };
 $("share").onclick=async()=>{
+  if(state.shareStarting)return; // 共有開始の二重実行を防ぐ
   if(state.sharing){stopShare();return;}
   if(!(navigator.mediaDevices&&navigator.mediaDevices.getDisplayMedia)){
     notice("このブラウザでは画面共有の送信ができないよ。受信と音声通話はそのまま使えるよ。");return;}
   notice(""); // 前回の失敗表示を残さない
+  state.shareStarting=true;
   try{
     state.screenStream=await navigator.mediaDevices.getDisplayMedia({
-      video:{frameRate:{ideal:30,max:60}},audio:false});
+      video:{frameRate:{ideal:60,max:60}},audio:false});
   }catch(e){
+    state.shareStarting=false;
     // 共有ピッカーのキャンセルはエラーではなく穏やかに伝える
     if(e&&(e.name==="NotAllowedError"||e.name==="AbortError"))
       notice("画面共有はキャンセルしたよ。共有したくなったらもう一度押してね",true);
+    else if(e&&(e.name==="NotSupportedError"||/not supported/i.test(e.message||"")))
+      notice("このブラウザでは画面共有の送信ができないよ。送る側はアプリ版を使ってね。受信と音声通話はそのまま使えるよ。");
     else
       notice("画面共有を始められなかったよ: "+(e&&e.message?e.message:e));
     return;
   }
+  if(state.leaving||!state.joined){
+    // 共有ピッカー表示中に退出していたら共有は始めない。
+    state.screenStream.getTracks().forEach(t=>t.stop());
+    state.screenStream=null; state.shareStarting=false;
+    return;
+  }
   state.screenTrack=state.screenStream.getVideoTracks()[0];
   state.screenTrack.onended=()=>stopShare();
-  try{
-    await Promise.all([...state.peers.values()]
-      .map(p=>safeReplaceTrack(p.videoSender,state.screenTrack)));
-  }catch(e){
-    notice("画面共有を始められなかったよ: "+(e&&e.message?e.message:e));
+  const targets=[...state.peers.values()];
+  const sendable=targets.filter(p=>p.videoSender);
+  if(targets.length&&!sendable.length){
+    // 送信枠が無いのに成功扱いにしない
+    notice("画面共有の送信枠を作れなかったよ。一度退出して入り直してね");
+    state.shareStarting=false;
     stopShare(); return;
   }
+  try{
+    await Promise.all(sendable.map(p=>safeReplaceTrack(p.videoSender,state.screenTrack)));
+  }catch(e){
+    notice("画面共有を始められなかったよ: "+(e&&e.message?e.message:e));
+    state.shareStarting=false;
+    stopShare(); return;
+  }
+  state.shareStarting=false;
   state.sharing=true;
   if(state.sig)state.sig.setSharing(true);
-  notice(""); // 成功したらエラー表示は消す
+  if(sendable.length<targets.length)
+    notice("一部の相手には画面を送れないみたい（接続を作り直すと直ることがあるよ）");
+  else
+    notice(""); // 成功したらエラー表示は消す
   updateShareButton(); renderPeers();
 };
 function stopShare(){
   if(state.screenStream)state.screenStream.getTracks().forEach(t=>t.stop());
   state.screenStream=null; state.screenTrack=null; state.sharing=false;
-  for(const p of state.peers.values())safeReplaceTrack(p.videoSender,null);
+  // replaceTrack(null) にすると SSRC 宣言が消え、再共有がネイティブ版へ
+  // 届かなくなる。ダミートラックへ戻して宣言を保つ。
+  for(const p of state.peers.values()){
+    if(!p.videoSender)continue;
+    const dummy=dummyVideoTrack();
+    if(dummy){p.dummyTracks.push(dummy);safeReplaceTrack(p.videoSender,dummy);}
+  }
   if(state.sig)state.sig.setSharing(false);
   updateShareButton(); renderPeers();
 }
 $("leave").onclick=()=>{
   state.leaving=true;
+  state.connectGen++; // 進行中の接続・再接続を無効化する
   clearTimeout(state.reconnectTimer);
   if(state.sharing)stopShare();
-  if(state.sig)state.sig.leave();
+  if(state.sig){state.sig.leave();state.sig=null;}
+  state.joined=false;
   clearPeers();
   $("room").classList.add("hidden");
   $("lobby").classList.remove("hidden");

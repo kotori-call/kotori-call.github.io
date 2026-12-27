@@ -64,6 +64,16 @@ enum NativeBridge {
         takeString(kotori_status_text())
     }
 
+    /// NO INPUT SIGNAL を出すべきか（判定は Rust 側。静止画面では false）。
+    static var noInputSignal: Bool {
+        kotori_no_input_signal()
+    }
+
+    /// 画面スロット持ち主の世代。変わったら古い画面（残像）を消す。
+    static var videoEpoch: UInt64 {
+        kotori_video_epoch()
+    }
+
     /// Rust側で入室中か。サーバー切断時にUIを未接続へ戻す同期用。
     static var isJoined: Bool {
         kotori_is_joined()

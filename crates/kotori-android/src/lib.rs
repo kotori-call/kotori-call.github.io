@@ -18,7 +18,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use jni::objects::{JByteArray, JObject, JShortArray, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jshortArray, jstring};
+use jni::sys::{jboolean, jbyteArray, jint, jlong, jshortArray, jstring};
 use jni::JNIEnv;
 use kotori_client::media::H264Decoder;
 use kotori_client::{join_room, CallConfig, CallEvent, CallHandle, ShareProfile};
@@ -40,10 +40,16 @@ const MIN_SCREEN_INTERVAL: Duration = Duration::from_millis(16);
 
 /// イベント受信タスクと JNI 関数で共有する状態。
 struct Shared {
+    /// 通話の世代番号。join / leave のたびに進む。古い世代の
+    /// event_loop が遅れて届いたイベント（特に Disconnected）で
+    /// 再入室後の状態を上書きしないための照合用。reset では戻さない。
+    generation: u64,
     /// 接続中・接続失敗・切断などの一言。入室中は空かエラー文。
     note: String,
     joined: bool,
     self_id: String,
+    /// 入室時に確定した自分の表示名（「テスト（自分）」表示用）。
+    self_name: String,
     peers: Vec<PeerInfo>,
     connected: Vec<PeerId>,
     self_speaking: bool,
@@ -57,15 +63,26 @@ struct Shared {
     video: Option<(u32, u32, Vec<u8>)>,
     /// 最新フレームの寸法。video を取り出した後も videoWidth/Height 用に残す。
     video_dims: (u32, u32),
+    /// 相手画面スロットの持ち主。同時に複数人が共有しても表示は
+    /// 最初に共有した相手に固定し、混線させない（止めたら次の人へ）。
+    screen_owner: Option<PeerId>,
+    /// スロット持ち主が変わるたびに進む。UI側は変化で古い画面を消す。
+    video_epoch: u64,
+    /// 現在の持ち主のフレームを一度でも表示したか。
+    video_shown: bool,
+    /// この入室で誰かが共有したことがあるか（NO INPUT SIGNAL 判定用）。
+    ever_shared: bool,
     last_screen_sent: Option<Instant>,
 }
 
 impl Shared {
     const fn new() -> Self {
         Self {
+            generation: 0,
             note: String::new(),
             joined: false,
             self_id: String::new(),
+            self_name: String::new(),
             peers: Vec::new(),
             connected: Vec::new(),
             self_speaking: false,
@@ -76,14 +93,21 @@ impl Shared {
             audio: VecDeque::new(),
             video: None,
             video_dims: (0, 0),
+            screen_owner: None,
+            video_epoch: 0,
+            video_shown: false,
+            ever_shared: false,
             last_screen_sent: None,
         }
     }
 
+    /// 表示・接続状態を初期化する。世代番号は照合用なので保持する。
+    /// NO INPUT SIGNAL の状態もここで必ずリセットする（入退室時）。
     fn reset(&mut self, note: &str) {
         self.note = note.to_string();
         self.joined = false;
         self.self_id.clear();
+        self.self_name.clear();
         self.peers.clear();
         self.connected.clear();
         self.self_speaking = false;
@@ -94,7 +118,49 @@ impl Shared {
         self.audio.clear();
         self.video = None;
         self.video_dims = (0, 0);
+        self.screen_owner = None;
+        self.video_epoch += 1;
+        self.video_shown = false;
+        self.ever_shared = false;
         self.last_screen_sent = None;
+    }
+
+    /// 共有中の相手から画面スロットの持ち主を決め直す。
+    /// 持ち主が共有を止めた／退出したら次の共有者へ移し、
+    /// 古いフレームは捨てる（混線・残像防止）。
+    fn refresh_screen_owner(&mut self) {
+        if self.peers.iter().any(|p| p.sharing) {
+            self.ever_shared = true;
+        }
+        let owner_valid = self
+            .screen_owner
+            .as_ref()
+            .is_some_and(|owner| self.peers.iter().any(|p| &p.peer_id == owner && p.sharing));
+        if !owner_valid {
+            let next = self
+                .peers
+                .iter()
+                .find(|p| p.sharing)
+                .map(|p| p.peer_id.clone());
+            if next != self.screen_owner {
+                self.screen_owner = next;
+                self.video = None;
+                self.video_dims = (0, 0);
+                self.video_shown = false;
+                self.video_epoch += 1;
+            }
+        }
+    }
+
+    /// NO INPUT SIGNAL を出すべきか。
+    /// - 共有中だがまだ1フレームも来ていない: 出す
+    /// - 共有中でフレーム表示済み: 静止画面でも出さない
+    /// - 共有が止まった後（この入室で共有があった）: 出す
+    /// - 誰も共有していない: 出さない
+    fn no_input_signal(&self) -> bool {
+        self.joined
+            && ((self.screen_owner.is_some() && !self.video_shown)
+                || (self.screen_owner.is_none() && self.ever_shared))
     }
 
     fn status_text(&self) -> String {
@@ -106,10 +172,15 @@ impl Shared {
             };
         }
         let mut text = format!("入室中（参加者{}人）", self.peers.len() + 1);
-        let mut me = if self.self_speaking && !self.muted {
-            "🟢 自分・🎙話してます".to_string()
+        let self_label = if self.self_name.is_empty() {
+            "テスト（自分）".to_string()
         } else {
-            "自分".to_string()
+            format!("{}（自分）", self.self_name)
+        };
+        let mut me = if self.self_speaking && !self.muted {
+            format!("🟢 {self_label}・🎙話してます")
+        } else {
+            self_label
         };
         if self.muted {
             me.push_str("・ミュート中");
@@ -138,7 +209,11 @@ impl Shared {
                 line.push_str("・ミュート中");
             }
             if peer.sharing {
-                line.push_str("・画面共有中");
+                if self.screen_owner.as_deref() == Some(peer.peer_id.as_str()) {
+                    line.push_str("・画面共有中（表示中）");
+                } else {
+                    line.push_str("・画面共有中（表示待ち）");
+                }
             }
             text.push_str(&line);
         }
@@ -180,6 +255,11 @@ struct CallState {
 
 static CALL: Mutex<Option<CallState>> = Mutex::new(None);
 static JOINING: AtomicBool = AtomicBool::new(false);
+/// join / leave 全体を直列化するロック。退出完了前に再入室すると
+/// 古い leave の teardown が新しい通話を殺すため、片方が終わるまで
+/// もう片方は待つ（Kotlin 側でも退出中は入室ボタンを止める）。
+/// iOS 版（crates/kotori-ios）と同じ仕組み。
+static LIFECYCLE: Mutex<()> = Mutex::new(());
 
 fn lock_shared() -> MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(|e| e.into_inner())
@@ -187,6 +267,18 @@ fn lock_shared() -> MutexGuard<'static, Shared> {
 
 fn lock_call() -> MutexGuard<'static, Option<CallState>> {
     CALL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_lifecycle() -> MutexGuard<'static, ()> {
+    LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 世代が現行と一致するときだけ共有状態を返す。照合と反映を同じ
+/// ロック区間で行うことで、確認後に再入室が割り込む隙をなくす。
+/// 古い世代なら None（呼び出し側はイベントループを終了する）。
+fn lock_shared_current(generation: u64) -> Option<MutexGuard<'static, Shared>> {
+    let shared = lock_shared();
+    (shared.generation == generation).then_some(shared)
 }
 
 /// 既存の通話があれば退出してランタイムを止める（最大300ms待つ）。
@@ -199,14 +291,18 @@ fn teardown_call() {
 }
 
 /// 受信イベントを共有状態へ反映するタスク。
-async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>) {
+/// 世代が古くなったら（退出・再入室済み）即終了し、遅れて届いた
+/// Disconnected 等で新しい通話の状態を reset しない。
+async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generation: u64) {
     // 共有者が複数いてもデコードが混ざらないようピアごとに持つ。
     // 表示は最新フレーム1枚だけ（最後に届いた相手の画面）。
     let mut decoders: HashMap<PeerId, H264Decoder> = HashMap::new();
     while let Some(event) = events.recv().await {
         match event {
             CallEvent::Joined { peer_id, peers } => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 shared.joined = true;
                 shared.self_id = peer_id;
                 shared.peers = peers;
@@ -215,22 +311,31 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>) {
                 shared.speaking.clear();
                 shared.connected.clear();
                 shared.note.clear();
+                shared.refresh_screen_owner();
             }
             CallEvent::PeerJoined(peer) => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 if !shared.peers.iter().any(|p| p.peer_id == peer.peer_id) {
                     shared.peers.push(peer);
                 }
+                shared.refresh_screen_owner();
             }
             CallEvent::PeerLeft(peer_id) => {
                 decoders.remove(&peer_id);
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 shared.peers.retain(|p| p.peer_id != peer_id);
                 shared.connected.retain(|id| id != &peer_id);
                 shared.speaking.retain(|id| id != &peer_id);
+                shared.refresh_screen_owner();
             }
             CallEvent::PeerState(peer) => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 if peer.muted {
                     shared.speaking.retain(|id| id != &peer.peer_id);
                 }
@@ -240,13 +345,18 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>) {
                 } else {
                     shared.peers.push(peer);
                 }
+                shared.refresh_screen_owner();
             }
             CallEvent::SelfSpeaking(speaking) => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 shared.self_speaking = speaking && !shared.muted;
             }
             CallEvent::PeerSpeaking { peer_id, speaking } => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 if speaking {
                     if !shared.speaking.contains(&peer_id) {
                         shared.speaking.push(peer_id);
@@ -256,10 +366,13 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>) {
                 }
             }
             CallEvent::RemoteAudio { pcm, .. } => {
-                lock_shared().push_audio(&pcm);
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
+                shared.push_audio(&pcm);
             }
             CallEvent::RemoteVideo { from, annexb } => {
-                let decoder = match decoders.entry(from) {
+                let decoder = match decoders.entry(from.clone()) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => match H264Decoder::new() {
                         Ok(decoder) => e.insert(decoder),
@@ -267,28 +380,60 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>) {
                     },
                 };
                 if let Some((width, height, rgba)) = decoder.decode_rgba(&annexb) {
-                    let mut shared = lock_shared();
-                    shared.video_dims = (width, height);
-                    shared.video = Some((width, height, rgba));
+                    let Some(mut shared) = lock_shared_current(generation) else {
+                        break;
+                    };
+                    // 表示スロットの持ち主のフレームだけ出す（同時共有の
+                    // 混線防止）。デコード自体は全員分続けるので、持ち主が
+                    // 交代しても次のフレームからすぐ表示できる。
+                    if shared.screen_owner.is_none()
+                        && shared.peers.iter().any(|p| p.peer_id == from)
+                    {
+                        // 共有状態の通知よりフレームが先に来た場合の受け皿。
+                        shared.screen_owner = Some(from.clone());
+                        shared.ever_shared = true;
+                    }
+                    if shared.screen_owner.as_deref() == Some(from.as_str()) {
+                        shared.video_dims = (width, height);
+                        shared.video = Some((width, height, rgba));
+                        shared.video_shown = true;
+                    }
                 }
             }
             CallEvent::PeerConnected(peer_id) => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 if !shared.connected.contains(&peer_id) {
                     shared.connected.push(peer_id);
                 }
+                // 接続が張れたら古いエラー表示は消す。
+                if shared.note.starts_with("エラー")
+                    || shared.note.contains("張り直し")
+                    || shared.note.contains("接続できません")
+                {
+                    shared.note.clear();
+                }
             }
             CallEvent::Error(message) => {
-                lock_shared().note = format!("エラー: {message}");
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
+                shared.note = format!("エラー: {message}");
             }
             CallEvent::SelfLevel(level) => {
-                lock_shared().self_level = level;
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
+                shared.self_level = level;
             }
             CallEvent::Reconnecting {
                 attempt,
                 delay_secs,
             } => {
-                let mut shared = lock_shared();
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
                 shared.self_speaking = false;
                 shared.self_level = 0.0;
                 shared.connected.clear();
@@ -297,7 +442,10 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>) {
                 );
             }
             CallEvent::Disconnected => {
-                lock_shared().reset("切断されました");
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
+                shared.reset("切断されました");
             }
         }
     }
@@ -352,14 +500,23 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_joinRoom(
     if JOINING.swap(true, Ordering::SeqCst) {
         return 0; // 接続処理中
     }
+    // 退出処理中なら完了まで待ってから入る（古い退出に殺されない）。
+    let _lifecycle = lock_lifecycle();
     let ok = join_room_blocking(&server_url, &room_code, &display_name);
     JOINING.store(false, Ordering::SeqCst);
     ok as jboolean
 }
 
+/// LIFECYCLE ロック保持中に呼ぶこと（join / leave の直列化）。
 fn join_room_blocking(server_url: &str, room_code: &str, display_name: &str) -> bool {
     teardown_call();
-    lock_shared().reset("接続中…");
+    // 世代を進めて旧 event_loop を無効化してから状態を初期化する。
+    let generation = {
+        let mut shared = lock_shared();
+        shared.generation += 1;
+        shared.reset("接続中…");
+        shared.generation
+    };
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -391,13 +548,15 @@ fn join_room_blocking(server_url: &str, room_code: &str, display_name: &str) -> 
         let mut shared = lock_shared();
         shared.joined = true;
         shared.self_id = handle.peer_id.clone();
+        shared.self_name = display_name.trim().to_string();
         shared.peers = handle.peers.clone();
         shared.note.clear();
+        shared.refresh_screen_owner();
     }
     // CallHandle のコマンド用ハンドルは保持したまま、イベント受信だけ取り出す。
     let (_dummy_tx, dummy_rx) = tokio::sync::mpsc::channel::<CallEvent>(1);
     let events = std::mem::replace(&mut handle.events, dummy_rx);
-    runtime.spawn(event_loop(events));
+    runtime.spawn(event_loop(events, generation));
 
     *lock_call() = Some(CallState { runtime, handle });
     true
@@ -406,6 +565,11 @@ fn join_room_blocking(server_url: &str, room_code: &str, display_name: &str) -> 
 /// NativeBridge.leaveRoom() に対応。ランタイム終了を少し待つので別スレッド推奨。
 #[no_mangle]
 pub extern "system" fn Java_app_kotoricall_NativeBridge_leaveRoom(_env: JNIEnv, _this: JObject) {
+    // 入室処理中なら完了まで待ってから出る。再入室側もこのロックで待つ。
+    // 接続中のキャンセルもこの経路（join 完了後に即 teardown される）。
+    let _lifecycle = lock_lifecycle();
+    // 先に世代を進め、退出に伴う Disconnected 等の遅延イベントを無効化する。
+    lock_shared().generation += 1;
     teardown_call();
     lock_shared().reset("退出しました");
 }
@@ -583,6 +747,26 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_videoWidth(
     lock_shared().video_dims.0 as jint
 }
 
+/// NativeBridge.noInputSignal() に対応。NO INPUT SIGNAL 表示の要否。
+/// 判定は Rust 側（共有状態とフレーム有無）で完結させる。
+#[no_mangle]
+pub extern "system" fn Java_app_kotoricall_NativeBridge_noInputSignal(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jboolean {
+    lock_shared().no_input_signal() as jboolean
+}
+
+/// NativeBridge.videoEpoch() に対応。画面スロット持ち主の世代。
+/// 変化したら Kotlin 側は古い画面（残像）を消す。
+#[no_mangle]
+pub extern "system" fn Java_app_kotoricall_NativeBridge_videoEpoch(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jlong {
+    lock_shared().video_epoch as jlong
+}
+
 /// NativeBridge.videoHeight() に対応。最新フレームの高さ（無ければ0）。
 #[no_mangle]
 pub extern "system" fn Java_app_kotoricall_NativeBridge_videoHeight(
@@ -658,7 +842,73 @@ mod tests {
         shared.peers[0].muted = false;
         shared.speaking.push("p1".into());
         let text = shared.status_text();
-        assert!(text.contains("🟢 自分・🎙話してます"));
+        assert!(text.contains("🟢 テスト（自分）・🎙話してます"));
         assert!(text.contains("🟢 あお・🎙話してます・接続中…"));
+    }
+
+    #[test]
+    fn screen_slot_is_fixed_and_no_input_rules() {
+        let mut shared = Shared::new();
+        shared.joined = true;
+        let peer = |id: &str, sharing: bool| PeerInfo {
+            peer_id: id.into(),
+            display_name: id.into(),
+            muted: false,
+            sharing,
+        };
+        // 誰も共有していない間は NO INPUT SIGNAL を出さない。
+        shared.peers = vec![peer("p1", false), peer("p2", false)];
+        shared.refresh_screen_owner();
+        assert!(!shared.no_input_signal());
+        // p1 が共有開始: フレームが来るまでは出す、来たら静止でも出さない。
+        shared.peers[0].sharing = true;
+        shared.refresh_screen_owner();
+        assert_eq!(shared.screen_owner.as_deref(), Some("p1"));
+        assert!(shared.no_input_signal());
+        shared.video_shown = true;
+        assert!(!shared.no_input_signal());
+        // p2 も共有を始めても持ち主は p1 のまま（混線しない）。
+        shared.peers[1].sharing = true;
+        shared.refresh_screen_owner();
+        assert_eq!(shared.screen_owner.as_deref(), Some("p1"));
+        // p1 が止めたら p2 へ移り、フレーム待ちに戻る。
+        shared.peers[0].sharing = false;
+        shared.refresh_screen_owner();
+        assert_eq!(shared.screen_owner.as_deref(), Some("p2"));
+        assert!(shared.no_input_signal());
+        // 全員止めたら NO INPUT SIGNAL。退出リセットで消える。
+        shared.peers[1].sharing = false;
+        shared.refresh_screen_owner();
+        assert!(shared.no_input_signal());
+        shared.reset("退出しました");
+        assert!(!shared.no_input_signal());
+        assert!(shared.screen_owner.is_none());
+    }
+
+    #[test]
+    fn stale_generation_disconnected_does_not_reset_rejoined_state() {
+        // 再入室後（世代42・入室中）に旧世代の Disconnected が遅れて
+        // 届いても状態を reset しない。現行世代の切断は従来どおり効く。
+        {
+            let mut shared = lock_shared();
+            shared.generation = 42;
+            shared.joined = true;
+            shared.note.clear();
+        }
+        let runtime = Runtime::new().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.try_send(CallEvent::Disconnected).unwrap();
+        drop(tx);
+        runtime.block_on(event_loop(rx, 41));
+        assert!(lock_shared().joined, "旧世代の切断で再入室後の状態が消えた");
+
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.try_send(CallEvent::Disconnected).unwrap();
+        drop(tx);
+        runtime.block_on(event_loop(rx, 42));
+        let mut shared = lock_shared();
+        assert!(!shared.joined);
+        assert_eq!(shared.generation, 42, "reset で世代が戻ってはいけない");
+        shared.reset("未接続");
     }
 }

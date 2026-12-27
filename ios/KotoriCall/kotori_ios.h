@@ -50,6 +50,12 @@ size_t kotori_poll_audio_pcm(int16_t *out, size_t capacity);
 /// Rust側で入室中か。サーバー切断時にUIを未接続へ戻す同期用。
 bool kotori_is_joined(void);
 
+/// NO INPUT SIGNAL 表示の要否（共有中・静止画面では false）。
+bool kotori_no_input_signal(void);
+
+/// 画面スロット持ち主の世代。変化したら古い画面を消す。
+uint64_t kotori_video_epoch(void);
+
 /// 参加者・発話・接続状態の表示用文字列。
 /// 返った文字列は kotori_free_string で解放すること。
 char *kotori_status_text(void);

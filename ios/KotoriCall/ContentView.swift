@@ -19,7 +19,7 @@ struct ContentView: View {
                     if model.isInRoom {
                         roomCard
                         participantsCard
-                        remoteScreenCard(image: model.remoteImage)
+                        remoteScreenCard(image: model.remoteImage, showNoInput: model.showNoInput)
                         controlsCard
                         shareCard
                     } else {
@@ -113,6 +113,15 @@ struct ContentView: View {
                         Text(model.statusText)
                     }
                     .frame(maxWidth: .infinity)
+                    if model.isConnecting {
+                        Button {
+                            model.cancelConnecting()
+                        } label: {
+                            Text("キャンセル")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(KotoriButtonStyle(background: KotoriTheme.ink))
+                    }
                 } else {
                     Button {
                         model.createRoom()
@@ -182,7 +191,7 @@ struct ContentView: View {
         }
     }
 
-    private func remoteScreenCard(image: UIImage?) -> some View {
+    private func remoteScreenCard(image: UIImage?, showNoInput: Bool) -> some View {
         card {
             VStack(alignment: .leading, spacing: 8) {
                 Text("相手の画面")
@@ -196,8 +205,8 @@ struct ContentView: View {
                     Text("ピンチで拡大・ドラッグで移動・ダブルタップでリセット")
                         .font(.caption)
                         .foregroundColor(KotoriTheme.muted)
-                } else {
-                    // 共有停止・映像が来ていない時は残像ではなく表示する
+                } else if showNoInput {
+                    // 共有停止後・映像待ちの時だけ表示する（未共有時は出さない）
                     Text("NO INPUT SIGNAL")
                         .font(.title3.bold())
                         .foregroundColor(Color(red: 0.98, green: 0.96, blue: 0.93))
@@ -205,6 +214,12 @@ struct ContentView: View {
                         .aspectRatio(16 / 9, contentMode: .fit)
                         .background(Color(red: 0.07, green: 0.07, blue: 0.07))
                         .cornerRadius(8)
+                } else {
+                    Text("相手が画面を共有するとここに出るよ")
+                        .font(.footnote)
+                        .foregroundColor(KotoriTheme.muted)
+                        .frame(maxWidth: .infinity)
+                        .aspectRatio(16 / 9, contentMode: .fit)
                 }
             }
         }
