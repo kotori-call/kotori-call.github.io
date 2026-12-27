@@ -12,8 +12,8 @@
 use std::collections::BTreeMap;
 
 use kotori_protocol::{
-    validate_display_name, ClientMessage, PeerId, PeerInfo, ProtocolError, RoomCode, ServerMessage,
-    SignalPayload, MAX_PEERS_PER_ROOM,
+    validate_chat_text, validate_display_name, ClientMessage, PeerId, PeerInfo, ProtocolError,
+    RoomCode, ServerMessage, SignalPayload, MAX_PEERS_PER_ROOM,
 };
 
 /// セッションが呼び出し側（UI / WebRTC 層）にやってほしいこと。
@@ -34,6 +34,12 @@ pub enum SessionAction {
     PeerStateChanged { peer: PeerInfo },
     /// サーバーからエラーが返った（UI にそのまま出せる文面）。
     ShowError { message: String },
+    /// チャットが届いた（UI のチャットログへ出す）。
+    ChatReceived {
+        peer_id: PeerId,
+        display_name: String,
+        text: String,
+    },
 }
 
 /// offer を出す側の決め方。
@@ -301,6 +307,29 @@ impl CallSession {
                     Vec::new()
                 }
             },
+            ServerMessage::Chat {
+                peer_id,
+                display_name,
+                text,
+            } => {
+                // 輸送側でも検証済みのはずだが、本文・名前はここでも
+                // 検証してから UI へ渡す（制御文字でのログ行偽装防止）。
+                // 自分宛てのエコーは出さない（自分の送信は UI が表示する）。
+                if Some(&peer_id) == self.self_id.as_ref() {
+                    return Vec::new();
+                }
+                match (
+                    validate_display_name(&display_name),
+                    validate_chat_text(&text),
+                ) {
+                    (Ok(display_name), Some(text)) => vec![SessionAction::ChatReceived {
+                        peer_id,
+                        display_name,
+                        text,
+                    }],
+                    _ => Vec::new(),
+                }
+            }
             ServerMessage::Error { message, .. } => {
                 vec![SessionAction::ShowError { message }]
             }
@@ -544,6 +573,46 @@ mod tests {
             from: "zz-waiting".into(),
             payload: offer,
         }));
+    }
+
+    #[test]
+    fn chat_is_validated_and_self_echo_dropped() {
+        let mut session = joined_session(); // 自分は peer-2
+        let actions = session.handle(ServerMessage::Chat {
+            peer_id: "peer-1".into(),
+            display_name: "あお".into(),
+            text: "  こんにちは🐦  ".into(),
+        });
+        assert_eq!(
+            actions,
+            vec![SessionAction::ChatReceived {
+                peer_id: "peer-1".into(),
+                display_name: "あお".into(),
+                text: "こんにちは🐦".into(),
+            }]
+        );
+        // 自分のエコーは出さない（UI が送信時に表示する）
+        assert!(session
+            .handle(ServerMessage::Chat {
+                peer_id: "peer-2".into(),
+                display_name: "自分".into(),
+                text: "やあ".into(),
+            })
+            .is_empty());
+        // 空・長すぎる本文、不正な名前は捨てる
+        for (name, text) in [
+            ("あお", "   "),
+            ("あお", &"あ".repeat(201)),
+            ("   ", "やあ"),
+        ] {
+            assert!(session
+                .handle(ServerMessage::Chat {
+                    peer_id: "peer-1".into(),
+                    display_name: name.into(),
+                    text: text.into(),
+                })
+                .is_empty());
+        }
     }
 
     #[test]

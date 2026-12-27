@@ -5,6 +5,13 @@ struct ContentView: View {
     @StateObject private var model = CallViewModel()
     /// 相手画面の全画面表示（fullScreenCover）中か。
     @State private var showFullscreen = false
+    /// 相手画面のズーム状態。NO INPUT SIGNAL で映像ビューが消えても
+    /// 等倍に戻らないよう、ここ（親）で保持して Binding で渡す。
+    /// 通常表示と全画面表示でも同じ状態を共有する。
+    @State private var zoomScale: CGFloat = 1
+    @State private var zoomOffset: CGSize = .zero
+    @State private var zoomBaseScale: CGFloat = 1
+    @State private var zoomBaseOffset: CGSize = .zero
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
 
@@ -24,6 +31,7 @@ struct ContentView: View {
                     if model.isInRoom {
                         roomCard
                         participantsCard
+                        chatCard
                         remoteScreenCard(image: model.remoteImage, showNoInput: model.showNoInput)
                         controlsCard
                         shareCard
@@ -44,6 +52,16 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $showFullscreen) {
             fullscreenRemote
         }
+        .onChange(of: model.isInRoom) { inRoom in
+            // 退出したらズームは等倍へ戻す（次の部屋へ持ち越さない）。
+            // NO INPUT SIGNAL の出入りでは戻さない。
+            if !inRoom {
+                zoomScale = 1
+                zoomBaseScale = 1
+                zoomOffset = .zero
+                zoomBaseOffset = .zero
+            }
+        }
         .onChange(of: scenePhase) { newPhase in
             // 設定アプリでマイクを許可して戻ったら案内を消す。
             if newPhase == .active {
@@ -56,7 +74,7 @@ struct ContentView: View {
 
     private var header: some View {
         VStack(spacing: 4) {
-            Text("🐦 Kotori Call v1.0.0-beta.3")
+            Text("🐦 Kotori Call v1.0.0-beta.4")
                 .font(.largeTitle.bold())
             Text("友達と話すための、小さな通話アプリ")
                 .font(.subheadline)
@@ -91,7 +109,7 @@ struct ContentView: View {
         }
     }
 
-    /// 入室・退出の通知。次の変化まで残り、✕で閉じられる。
+    /// 入室・退出の通知。6秒で自動で消え、✕でも閉じられる。
     private func noticeBanner(_ notice: String) -> some View {
         card {
             HStack(spacing: 8) {
@@ -113,12 +131,15 @@ struct ContentView: View {
 
     /// 相手画面の全画面表示。映像はライブ更新され、ズーム
     /// （ピンチ/ドラッグ/ダブルタップ）もそのまま使える。
-    /// ズーム状態は全画面側で等倍から始まる（通常表示とは別管理）。
+    /// ズーム状態は通常表示と共有する（親の @State）。
     private var fullscreenRemote: some View {
         ZStack {
             Color.black.ignoresSafeArea()
             if let image = model.remoteImage {
-                ZoomableRemoteImage(image: image)
+                ZoomableRemoteImage(
+                    image: image,
+                    scale: $zoomScale, offset: $zoomOffset,
+                    baseScale: $zoomBaseScale, baseOffset: $zoomBaseOffset)
                     .padding(.vertical, 8)
             } else {
                 Text(model.showNoInput ? "NO INPUT SIGNAL" : "相手の画面はまだ来ていません")
@@ -265,6 +286,77 @@ struct ContentView: View {
         }
     }
 
+    private var chatCard: some View {
+        card {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("チャット")
+                    .font(.headline)
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if model.chatMessages.isEmpty {
+                                Text("まだメッセージはないよ。リアクションだけでも送れるよ🐦")
+                                    .font(.footnote)
+                                    .foregroundColor(KotoriTheme.muted)
+                            }
+                            ForEach(model.chatMessages) { message in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text(message.own ? "\(message.name)（自分）" : message.name)
+                                        .font(.footnote.bold())
+                                        .foregroundColor(
+                                            message.own ? KotoriTheme.nest : KotoriTheme.leaf)
+                                    Text(message.text)
+                                        .font(.body)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                .id(message.id)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 220)
+                    .onChange(of: model.chatMessages.last?.id) { _ in
+                        // 新着で最新までスクロールする
+                        if let last = model.chatMessages.last {
+                            withAnimation {
+                                proxy.scrollTo(last.id, anchor: .bottom)
+                            }
+                        }
+                    }
+                }
+                HStack(spacing: 8) {
+                    ForEach(["👍", "❤️", "😂", "🐦"], id: \.self) { emoji in
+                        Button {
+                            model.sendReaction(emoji)
+                        } label: {
+                            Text(emoji)
+                                .font(.title3)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                        }
+                        .accessibilityLabel("\(emoji)を送る")
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("メッセージを入力（200文字まで）", text: $model.chatDraft)
+                        .textFieldStyle(KotoriFieldStyle())
+                        .submitLabel(.send)
+                        .onSubmit {
+                            model.sendChat()
+                        }
+                    Button {
+                        model.sendChat()
+                    } label: {
+                        Text("送信")
+                            .font(.body.bold())
+                    }
+                    .buttonStyle(KotoriButtonStyle(background: KotoriTheme.leaf))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private func remoteScreenCard(image: UIImage?, showNoInput: Bool) -> some View {
         card {
             VStack(alignment: .leading, spacing: 8) {
@@ -280,11 +372,13 @@ struct ContentView: View {
                     }
                 }
                 if let image {
-                    // 画像が毎フレーム差し替わってもズーム状態は
-                    // ZoomableRemoteImage 側の @State に残る。
-                    // 映像が途切れて nil になると NO INPUT SIGNAL に
-                    // 切り替わり、ズームもリセットされる。
-                    ZoomableRemoteImage(image: image)
+                    // ズーム状態は親の @State にあるので、画像が毎フレーム
+                    // 差し替わっても、NO INPUT SIGNAL を跨いでも等倍に
+                    // 戻らない。
+                    ZoomableRemoteImage(
+                        image: image,
+                        scale: $zoomScale, offset: $zoomOffset,
+                        baseScale: $zoomBaseScale, baseOffset: $zoomBaseOffset)
                     Text("ピンチで拡大・ドラッグで移動・ダブルタップでリセット")
                         .font(.caption)
                         .foregroundColor(KotoriTheme.muted)
@@ -413,14 +507,15 @@ struct ContentView: View {
 private struct ZoomableRemoteImage: View {
     let image: UIImage
 
-    /// 現在の倍率と移動量（表示に使う値）。
-    @State private var scale: CGFloat = 1
-    @State private var offset: CGSize = .zero
+    /// 現在の倍率と移動量（表示に使う値）。親の @State を共有するので、
+    /// NO INPUT SIGNAL でこのビューが消えても等倍に戻らない。
+    @Binding var scale: CGFloat
+    @Binding var offset: CGSize
     /// ジェスチャ開始時点の倍率と移動量。
     /// MagnificationGesture / DragGesture の値は開始からの累積なので、
     /// これに足し合わせる形で現在の値を出す。
-    @State private var baseScale: CGFloat = 1
-    @State private var baseOffset: CGSize = .zero
+    @Binding var baseScale: CGFloat
+    @Binding var baseOffset: CGSize
 
     private var imageAspectRatio: CGFloat {
         guard image.size.height > 0 else { return 16 / 9 }

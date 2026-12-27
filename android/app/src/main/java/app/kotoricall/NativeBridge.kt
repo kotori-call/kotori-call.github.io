@@ -13,7 +13,7 @@ object NativeBridge {
         System.loadLibrary("kotori_android")
     }
 
-    /** JNI疎通確認用。例: "kotori-core 1.0.0-beta.3" */
+    /** JNI疎通確認用。例: "kotori-core 1.0.0-beta.4" */
     external fun version(): String?
 
     /** 「部屋を作る」用のランダムなルームコード（紛らわしい文字なし・6文字）。 */
@@ -30,6 +30,18 @@ object NativeBridge {
     external fun leaveRoom()
 
     external fun setMuted(muted: Boolean)
+
+    /**
+     * チャット（リアクション絵文字含む）を送る。送れたら true で、
+     * 自分の分も chatLog() へ入る。未入室・空文・送信失敗は false。
+     */
+    external fun sendChat(text: String): Boolean
+
+    /** チャットログ（最新50件、「名前: 本文」の改行区切り）。空なら空文字。 */
+    external fun chatLog(): String?
+
+    /** チャットログの世代。変化したときだけ chatLog() を読み直す。 */
+    external fun chatRevision(): Long
 
     /** 画面共有の開始/停止を Rust 側へ伝える（フレーム送信とは別）。 */
     external fun setSharing(sharing: Boolean)
@@ -55,10 +67,11 @@ object NativeBridge {
     /** 画面スロット持ち主の世代。変わったら古い画面（残像）を消す。 */
     external fun videoEpoch(): Long
 
-    /** 最新の相手画面RGBA。新しいフレームが無ければ null。寸法は videoWidth/Height。 */
+    /**
+     * 最新の相手画面。新しいフレームが無ければ null。
+     * 先頭8バイトが幅・高さ（各4バイト、ビッグエンディアン）で、
+     * 続けて RGBA 本体。寸法を別呼び出しで読むと共有停止・持ち主交代と
+     * 競合して寸法だけずれるため、1回で原子的に受け取る。
+     */
     external fun pollVideoFrame(): ByteArray?
-
-    external fun videoWidth(): Int
-
-    external fun videoHeight(): Int
 }

@@ -37,6 +37,32 @@ const MIN_SCREEN_INTERVAL: Duration = Duration::from_millis(16);
 /// 共有中でもこの時間フレームが来なければ NO INPUT SIGNAL とする。
 /// 送信側 keepalive（約1.2秒間隔）で静止画面でもフレームは届く前提。
 const NO_INPUT_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
+/// チャットログの保持件数（最新50件。Swift 側でも同じ上限で表示）。
+const MAX_CHAT_MESSAGES: usize = 50;
+/// チャット本文の上限（文字数）。送信・受信ともここで切る。
+const MAX_CHAT_CHARS: usize = 200;
+/// エラー表示（note）を残す時間。過ぎたら古いエラーとして消す
+/// （再接続中などの状態表示は消さない）。
+const ERROR_NOTE_TTL: Duration = Duration::from_secs(15);
+
+/// チャット1件。Swift へは JSON で渡す。
+#[derive(Clone)]
+struct ChatMessage {
+    display_name: String,
+    text: String,
+    own: bool,
+}
+
+/// チャット本文の整形: 制御文字を除去し、前後空白を落として200文字まで。
+fn sanitize_chat_text(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_CHAT_CHARS)
+        .collect()
+}
 
 /// イベント受信タスクと C ABI 関数で共有する状態。
 struct Shared {
@@ -46,6 +72,10 @@ struct Shared {
     generation: u64,
     /// 接続中・接続失敗・切断などの一言。入室中は空かエラー文。
     note: String,
+    /// note を設定した時刻（エラー表示の期限切れ判定用）。
+    note_since: Option<Instant>,
+    /// 受信・自分のチャット（Swift が poll で取り出す。最新50件）。
+    chat_log: VecDeque<ChatMessage>,
     joined: bool,
     self_id: String,
     /// 入室時に確定した自分の表示名（「テスト（自分）」表示用）。
@@ -80,6 +110,8 @@ impl Shared {
         Self {
             generation: 0,
             note: String::new(),
+            note_since: None,
+            chat_log: VecDeque::new(),
             joined: false,
             self_id: String::new(),
             self_name: String::new(),
@@ -103,8 +135,60 @@ impl Shared {
 
     /// 表示・接続状態を初期化する。世代番号は照合用なので保持する。
     /// NO INPUT SIGNAL の状態もここで必ずリセットする（入退室時）。
+    /// note を設定し、期限判定用の時刻も更新する。
+    fn set_note(&mut self, note: String) {
+        self.note_since = if note.is_empty() {
+            None
+        } else {
+            Some(Instant::now())
+        };
+        self.note = note;
+    }
+
+    /// 表示すべき note。エラー表示は一定時間で古いものとして消す
+    /// （接続中・再接続中・切断理由などの状態表示は残す）。
+    fn visible_note(&self) -> &str {
+        if self.note.starts_with("エラー") {
+            if let Some(since) = self.note_since {
+                if since.elapsed() >= ERROR_NOTE_TTL {
+                    return "";
+                }
+            }
+        }
+        &self.note
+    }
+
+    /// チャットをログへ積む（整形済み本文のみ。空なら積まない）。
+    fn push_chat(&mut self, display_name: &str, text: &str, own: bool) {
+        let text = sanitize_chat_text(text);
+        if text.is_empty() {
+            return;
+        }
+        let name: String = display_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(32)
+            .collect();
+        self.chat_log.push_back(ChatMessage {
+            display_name: if name.is_empty() {
+                "テスト".to_string()
+            } else {
+                name
+            },
+            text,
+            own,
+        });
+        while self.chat_log.len() > MAX_CHAT_MESSAGES {
+            self.chat_log.pop_front();
+        }
+    }
+
     fn reset(&mut self, note: &str) {
-        self.note = note.to_string();
+        self.set_note(note.to_string());
+        self.chat_log.clear();
         self.joined = false;
         self.self_id.clear();
         self.self_name.clear();
@@ -215,10 +299,11 @@ impl Shared {
 
     fn status_text(&self) -> String {
         if !self.joined {
-            return if self.note.is_empty() {
+            let note = self.visible_note();
+            return if note.is_empty() {
                 "未接続".to_string()
             } else {
-                self.note.clone()
+                note.to_string()
             };
         }
         let mut text = format!("入室中（参加者{}人）", self.peers.len() + 1);
@@ -270,8 +355,9 @@ impl Shared {
         if self.peers.is_empty() {
             text.push_str("\n相手の入室待ち");
         }
-        if !self.note.is_empty() {
-            text.push_str(&format!("\n{}", self.note));
+        let note = self.visible_note();
+        if !note.is_empty() {
+            text.push_str(&format!("\n{note}"));
         }
         text
     }
@@ -359,7 +445,7 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                 shared.self_level = 0.0;
                 shared.speaking.clear();
                 shared.connected.clear();
-                shared.note.clear();
+                shared.set_note(String::new());
                 shared.refresh_screen_owner();
             }
             CallEvent::PeerJoined(peer) => {
@@ -395,6 +481,16 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                     shared.peers.push(peer);
                 }
                 shared.refresh_screen_owner();
+            }
+            CallEvent::Chat {
+                peer_id: _,
+                display_name,
+                text,
+            } => {
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
+                shared.push_chat(&display_name, &text, false);
             }
             CallEvent::SelfSpeaking(speaking) => {
                 let Some(mut shared) = lock_shared_current(generation) else {
@@ -447,14 +543,14 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                     || shared.note.contains("張り直し")
                     || shared.note.contains("接続できません")
                 {
-                    shared.note.clear();
+                    shared.set_note(String::new());
                 }
             }
             CallEvent::Error(message) => {
                 let Some(mut shared) = lock_shared_current(generation) else {
                     break;
                 };
-                shared.note = format!("エラー: {message}");
+                shared.set_note(format!("エラー: {message}"));
             }
             CallEvent::SelfLevel(level) => {
                 let Some(mut shared) = lock_shared_current(generation) else {
@@ -472,9 +568,9 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                 shared.self_speaking = false;
                 shared.self_level = 0.0;
                 shared.connected.clear();
-                shared.note = format!(
+                shared.set_note(format!(
                     "切断されました。自動で再接続します…（{attempt}回目、{delay_secs}秒後）"
-                );
+                ));
             }
             CallEvent::Disconnected(reason) => {
                 let Some(mut shared) = lock_shared_current(generation) else {
@@ -529,7 +625,7 @@ fn join_room_blocking(server_url: &str, room_code: &str, display_name: &str) -> 
         shared.self_id = handle.peer_id.clone();
         shared.self_name = display_name.trim().to_string();
         shared.peers = handle.peers.clone();
-        shared.note.clear();
+        shared.set_note(String::new());
         shared.refresh_screen_owner();
     }
     // CallHandle のコマンド用ハンドルは保持したまま、イベント受信だけ取り出す。
@@ -592,11 +688,11 @@ pub unsafe extern "C" fn kotori_join_room(
         unsafe { read_c_string(room_code) },
         unsafe { read_c_string(display_name) },
     ) else {
-        lock_shared().note = "接続失敗: 入力が読み取れませんでした".into();
+        lock_shared().set_note("接続失敗: 入力が読み取れませんでした".into());
         return false;
     };
     if JOINING.swap(true, Ordering::SeqCst) {
-        lock_shared().note = "接続処理中です。少し待ってね".into();
+        lock_shared().set_note("接続処理中です。少し待ってね".into());
         return false; // 接続処理中
     }
     // 退出処理中なら完了まで待ってから入る（古い退出に殺されない）。
@@ -647,6 +743,63 @@ pub extern "C" fn kotori_set_sharing(sharing: bool) {
     if let Some(state) = lock_call().as_ref() {
         state.handle.set_sharing(sharing, ShareProfile::HD_60);
     }
+}
+
+/// チャット（リアクション絵文字含む）を送る。制御文字除去・200文字
+/// までの整形はここでも行う。送れたら true（自分の文もログへ積むので
+/// Swift 側は poll で受け取って表示するだけでよい）。
+///
+/// # Safety
+/// `text` は NUL 終端の有効な UTF-8 文字列か NULL であること。
+#[no_mangle]
+pub unsafe extern "C" fn kotori_send_chat(text: *const c_char) -> bool {
+    let Some(text) = (unsafe { read_c_string(text) }) else {
+        return false;
+    };
+    let text = sanitize_chat_text(&text);
+    if text.is_empty() {
+        return false;
+    }
+    let self_name = lock_shared().self_name.clone();
+    let sent = match lock_call().as_ref() {
+        Some(state) => state.handle.send_chat(&text),
+        None => false,
+    };
+    if sent {
+        lock_shared().push_chat(&self_name, &text, true);
+    }
+    sent
+}
+
+/// 未表示のチャットを1件取り出す。JSON 文字列
+/// `{"name":"表示名","text":"本文","own":false}` を返し、無ければ NULL。
+/// 返った文字列は kotori_free_string で解放すること。
+#[no_mangle]
+pub extern "C" fn kotori_poll_chat_message() -> *mut c_char {
+    let Some(message) = lock_shared().chat_log.pop_front() else {
+        return std::ptr::null_mut();
+    };
+    // 依存を増やさず手書きで JSON 化する（" と \ と制御文字だけ逃がす。
+    // 名前・本文とも整形済みで制御文字は入っていない）。
+    fn escape(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        for c in text.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+                c => out.push(c),
+            }
+        }
+        out
+    }
+    let json = format!(
+        "{{\"name\":\"{}\",\"text\":\"{}\",\"own\":{}}}",
+        escape(&message.display_name),
+        escape(&message.text),
+        message.own
+    );
+    into_c_string(&json)
 }
 
 /// マイクPCM（48kHz モノラル PCM16）を送る。
@@ -947,7 +1100,7 @@ mod tests {
             let mut shared = lock_shared();
             shared.generation = 42;
             shared.joined = true;
-            shared.note.clear();
+            shared.set_note(String::new());
         }
         let runtime = Runtime::new().unwrap();
         let (tx, rx) = tokio::sync::mpsc::channel(4);
@@ -1051,5 +1204,66 @@ mod tests {
         shared.reset("退出しました");
         assert!(!shared.no_input_signal());
         assert!(shared.screen_owner.is_none());
+    }
+
+    #[test]
+    fn chat_is_sanitized_capped_and_cleared_on_reset() {
+        assert_eq!(sanitize_chat_text(" a\u{0}b\u{1f}c\u{7f} "), "abc");
+        assert_eq!(sanitize_chat_text(&"あ".repeat(250)).chars().count(), 200);
+        assert_eq!(sanitize_chat_text("👍"), "👍");
+
+        let mut shared = Shared::new();
+        shared.push_chat("あお", "  こんにちは  ", false);
+        shared.push_chat("", "   ", false); // 空本文は積まない
+        for i in 0..60 {
+            shared.push_chat("相手", &format!("m{i}"), false);
+        }
+        assert_eq!(shared.chat_log.len(), MAX_CHAT_MESSAGES);
+        // 最新50件だけ残る（こんにちは＋m0..m8 は落ちる）
+        assert_eq!(shared.chat_log.front().unwrap().text, "m10");
+        assert_eq!(shared.chat_log.back().unwrap().text, "m59");
+
+        shared.reset("退出しました");
+        assert!(shared.chat_log.is_empty());
+    }
+
+    #[test]
+    fn stale_error_note_expires_but_state_note_stays() {
+        let mut shared = Shared::new();
+        shared.joined = true;
+        shared.set_note("エラー: 画面送信エラー".into());
+        assert!(shared.status_text().contains("エラー"));
+        // 期限を過ぎたエラーは古い表示として消える。
+        shared.note_since = Some(Instant::now() - ERROR_NOTE_TTL);
+        assert!(!shared.status_text().contains("エラー"));
+        // 再接続中などの状態表示は期限で消さない。
+        shared.set_note("切断されました。自動で再接続します…".into());
+        shared.note_since = Some(Instant::now() - ERROR_NOTE_TTL);
+        assert!(shared.status_text().contains("再接続"));
+    }
+
+    #[test]
+    fn chat_poll_json_and_send_rejects_empty() {
+        // 通話が無い状態では送信できない（空・NULL も同様）。
+        unsafe {
+            assert!(!kotori_send_chat(std::ptr::null()));
+            let empty = CString::new("   ").unwrap();
+            assert!(!kotori_send_chat(empty.as_ptr()));
+        }
+        {
+            let mut shared = lock_shared();
+            shared.chat_log.clear();
+            shared.push_chat("あ\"お", "や\\っほー🐦", true);
+        }
+        let ptr = kotori_poll_chat_message();
+        assert!(!ptr.is_null());
+        let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { kotori_free_string(ptr) };
+        assert_eq!(
+            json,
+            "{\"name\":\"あ\\\"お\",\"text\":\"や\\\\っほー🐦\",\"own\":true}"
+        );
+        // 取り出したら消える
+        assert!(kotori_poll_chat_message().is_null());
     }
 }

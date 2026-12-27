@@ -32,7 +32,7 @@ async fn two_clients_join_and_relay_signaling() {
         .unwrap();
     assert!(a.peers.is_empty());
 
-    let b = join_room(&url, "KOTORI", "友達", local_config())
+    let mut b = join_room(&url, "KOTORI", "友達", local_config())
         .await
         .unwrap();
     assert_eq!(b.peers.len(), 1);
@@ -64,6 +64,39 @@ async fn two_clients_join_and_relay_signaling() {
         }
     }
     assert!(saw_state, "PeerState が届かなかった");
+
+    // チャットが相手へ届く（送信者名はサーバー保持の名前）
+    assert!(b.send_chat("こんにちは🐦"));
+    assert!(!b.send_chat("   "));
+    let mut saw_chat = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_chat {
+        if let Ok(Some(CallEvent::Chat {
+            display_name, text, ..
+        })) = tokio::time::timeout(Duration::from_millis(500), a.events.recv()).await
+        {
+            assert_eq!(display_name, "友達");
+            assert_eq!(text, "こんにちは🐦");
+            saw_chat = true;
+        }
+    }
+    assert!(saw_chat, "Chat が届かなかった");
+
+    // リアクション絵文字もチャットとして届く
+    assert!(a.send_chat("👍"));
+    let mut saw_reaction = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !saw_reaction {
+        if let Ok(Some(CallEvent::Chat {
+            display_name, text, ..
+        })) = tokio::time::timeout(Duration::from_millis(500), b.events.recv()).await
+        {
+            assert_eq!(display_name, "あお");
+            assert_eq!(text, "👍");
+            saw_reaction = true;
+        }
+    }
+    assert!(saw_reaction, "リアクションが届かなかった");
 
     b.leave();
     a.leave();
@@ -257,6 +290,51 @@ async fn public_mqtt_two_clients_join() {
         );
     }
     assert!(saw_joined, "公開ブローカー経由で PeerJoined が届かなかった");
+
+    // チャットは presence に載って相手へ届く。
+    assert!(b.send_chat("MQTTでも届く？🐦"));
+    let mut saw_chat = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline && !saw_chat {
+        if let Ok(Some(CallEvent::Chat {
+            display_name, text, ..
+        })) = tokio::time::timeout(Duration::from_millis(500), a.events.recv()).await
+        {
+            assert_eq!(display_name, "友達");
+            assert_eq!(text, "MQTTでも届く？🐦");
+            saw_chat = true;
+        }
+    }
+    assert!(saw_chat, "公開ブローカー経由で Chat が届かなかった");
+
+    // 後から入った人は、入室前のチャット（retained presence）を
+    // 再表示されない。入室後の新しい発言は届く。
+    let mut c = join_room(url, code.as_str(), "後入り", local_config())
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(CallEvent::Chat { text, .. })) =
+            tokio::time::timeout(Duration::from_millis(500), c.events.recv()).await
+        {
+            panic!("入室前のチャットが再表示された: {text}");
+        }
+    }
+    assert!(a.send_chat("入室後の発言👍"));
+    let mut saw_new_chat = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while tokio::time::Instant::now() < deadline && !saw_new_chat {
+        if let Ok(Some(CallEvent::Chat {
+            display_name, text, ..
+        })) = tokio::time::timeout(Duration::from_millis(500), c.events.recv()).await
+        {
+            assert_eq!(display_name, "あお");
+            assert_eq!(text, "入室後の発言👍");
+            saw_new_chat = true;
+        }
+    }
+    assert!(saw_new_chat, "後入り者に新しい Chat が届かなかった");
+    c.leave();
     b.leave();
     a.leave();
     tokio::time::sleep(Duration::from_millis(500)).await;

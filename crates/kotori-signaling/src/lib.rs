@@ -3,8 +3,8 @@
 
 use futures_util::{SinkExt, StreamExt};
 use kotori_protocol::{
-    validate_display_name, ClientMessage, PeerId, PeerInfo, RoomCode, ServerMessage,
-    MAX_PEERS_PER_ROOM,
+    validate_chat_text, validate_display_name, ClientMessage, PeerId, PeerInfo, RoomCode,
+    ServerMessage, MAX_PEERS_PER_ROOM,
 };
 use std::collections::HashMap;
 use tokio::sync::mpsc;
@@ -102,6 +102,33 @@ impl Rooms {
                 }
             }
         }
+    }
+
+    /// チャットを同じ部屋の他の全員へ中継する。送信者名は入室時に
+    /// 受け付けたサーバー保持の名前を使う（本文に名前は載らないので
+    /// なりすましできない）。本文が不正・送信者が部屋にいなければ
+    /// 何も送らず false。
+    pub fn relay_chat(&self, room: &RoomCode, peer_id: &PeerId, text: &str) -> bool {
+        let Some(text) = validate_chat_text(text) else {
+            return false;
+        };
+        let Some(peers) = self.rooms.get(room) else {
+            return false;
+        };
+        let Some(sender) = peers.get(peer_id) else {
+            return false;
+        };
+        let display_name = sender.info.display_name.clone();
+        for peer in peers.values() {
+            if peer.info.peer_id != *peer_id {
+                let _ = peer.tx.send(ServerMessage::Chat {
+                    peer_id: peer_id.clone(),
+                    display_name: display_name.clone(),
+                    text: text.clone(),
+                });
+            }
+        }
+        true
     }
 
     pub fn room_count(&self) -> usize {
@@ -230,6 +257,11 @@ async fn handle_socket(socket: axum::extract::ws::WebSocket, rooms: SharedRooms)
                     rooms.lock().await.set_state(room, peer_id, muted, sharing);
                 }
             }
+            ClientMessage::Chat { text } => {
+                if let Some((room, peer_id)) = &joined {
+                    rooms.lock().await.relay_chat(room, peer_id, &text);
+                }
+            }
             ClientMessage::Ping => {
                 let _ = tx.send(ServerMessage::Pong);
             }
@@ -300,6 +332,36 @@ mod tests {
             "2回目は再利用判定できるよう AddrInUse になること"
         );
         first.abort();
+    }
+
+    #[tokio::test]
+    async fn chat_relays_to_others_with_server_held_name() {
+        let mut rooms = Rooms::new();
+        let (id1, mut rx1) = join(&mut rooms, "あお");
+        let (_id2, mut rx2) = join(&mut rooms, "友達");
+        // 入室通知を読み捨てる
+        let _ = rx1.try_recv();
+        let room = RoomCode::parse("KOTORI").unwrap();
+        assert!(rooms.relay_chat(&room, &id1, "  こんにちは🐦 "));
+        match rx2.recv().await.unwrap() {
+            ServerMessage::Chat {
+                peer_id,
+                display_name,
+                text,
+            } => {
+                assert_eq!(peer_id, id1);
+                assert_eq!(display_name, "あお");
+                assert_eq!(text, "こんにちは🐦");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+        // 送信者本人へは返らない
+        assert!(rx1.try_recv().is_err());
+        // 不正な本文・部屋にいない送信者は中継しない
+        assert!(!rooms.relay_chat(&room, &id1, "   "));
+        assert!(!rooms.relay_chat(&room, &id1, &"あ".repeat(201)));
+        assert!(!rooms.relay_chat(&room, &"peer-999".to_string(), "やあ"));
+        assert!(rx2.try_recv().is_err());
     }
 
     #[test]

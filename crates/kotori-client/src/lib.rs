@@ -11,14 +11,16 @@ pub mod ice;
 pub mod media;
 pub mod mqtt_signaling;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use kotori_core::session::{CallSession, OfferRule, SessionAction};
 use kotori_core::{DeviceTier, ScreenShareProfile, SpeakingDetector};
-use kotori_protocol::{ClientMessage, PeerId, PeerInfo, ServerMessage, SignalPayload};
+use kotori_protocol::{
+    validate_chat_text, ClientMessage, PeerId, PeerInfo, ServerMessage, SignalPayload,
+};
 use media::{FramePacer, H264Depacketizer, H264Encoder, OpusDecoder, OpusEncoder};
 use tokio::sync::{mpsc, oneshot};
 use webrtc::api::interceptor_registry::register_default_interceptors;
@@ -87,6 +89,13 @@ pub enum CallEvent {
         peer_id: PeerId,
         speaking: bool,
     },
+    /// 相手からのチャット（リアクション絵文字もこれで届く）。
+    /// 自分の送信はここには来ない（UI が送信時に表示する）。
+    Chat {
+        peer_id: PeerId,
+        display_name: String,
+        text: String,
+    },
     Error(String),
     /// シグナリングが切れた。自動で再接続を試みる（attempt回目、delay秒後）。
     Reconnecting {
@@ -130,6 +139,8 @@ enum Command {
         height: u32,
         generation: u64,
     },
+    /// 検証済みチャット本文。
+    Chat(String),
     Leave,
 }
 
@@ -149,6 +160,13 @@ struct MediaGate {
 }
 
 impl MediaGate {
+    /// この世代の画面フレームをまだ送ってよいか。共有停止→即再開では
+    /// 世代が進むので、停止前の保持フレーム・滞留フレームはここで落ちる。
+    fn screen_frame_current(&self, generation: u64) -> bool {
+        self.sharing.load(Ordering::SeqCst)
+            && self.screen_generation.load(Ordering::SeqCst) == generation
+    }
+
     fn new(profile: ScreenShareProfile) -> Self {
         Self {
             muted: AtomicBool::new(false),
@@ -231,6 +249,17 @@ impl CallHandle {
             height,
             generation,
         });
+    }
+
+    /// チャット（リアクション絵文字含む）を同じ部屋の全員へ送る。
+    /// 本文を検証し、送れたら true。空・200文字超え・キュー満杯は false
+    /// （UI は false の時、自分のログにも出さず入力を残すこと）。
+    /// 再接続中・入室確定前に送った分は actor が保持し、入室後に送る。
+    pub fn send_chat(&self, text: &str) -> bool {
+        let Some(text) = validate_chat_text(text) else {
+            return false;
+        };
+        self.cmd.try_send(Command::Chat(text)).is_ok()
     }
 
     pub fn leave(&self) {
@@ -329,6 +358,52 @@ fn room_full_should_retry(ever_joined: bool, since_first: Option<Duration>) -> b
             .unwrap_or(true)
 }
 
+/// サーバー／輸送からの Error の扱い。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorDisposition {
+    /// 入室済み後の満員判定。自分の残像 presence が原因のことがあるので、
+    /// 残像が消えるまで再接続で待つ（エラー表示は Reconnecting に任せる）。
+    RetryRoomFull,
+    /// 入室前（join_room 待ち）のエラー。入室失敗として理由を返す。
+    RejectJoin,
+    /// 入室済み後の満員確定。理由を Disconnected に載せて終了する
+    /// （「切断しました」で上書きされないようにするため）。
+    Terminal,
+    /// その他の入室後エラー。表示だけして、輸送の切断→再接続に任せる。
+    ShowOnly,
+}
+
+fn error_disposition(
+    code: &str,
+    join_pending: bool,
+    ever_joined: bool,
+    room_full_elapsed: Option<Duration>,
+) -> ErrorDisposition {
+    if code == "room_full"
+        && !join_pending
+        && room_full_should_retry(ever_joined, room_full_elapsed)
+    {
+        ErrorDisposition::RetryRoomFull
+    } else if join_pending {
+        ErrorDisposition::RejectJoin
+    } else if code == "room_full" {
+        ErrorDisposition::Terminal
+    } else {
+        ErrorDisposition::ShowOnly
+    }
+}
+
+/// 再接続中・入室確定前に送られたチャットの保持上限。
+/// 超えたら古い方を捨てる（最新の発言・リアクションを優先）。
+const MAX_PENDING_CHATS: usize = 32;
+
+fn push_pending_chat(pending: &mut VecDeque<String>, text: String) {
+    if pending.len() >= MAX_PENDING_CHATS {
+        pending.pop_front();
+    }
+    pending.push_back(text);
+}
+
 /// 再接続の待ち時間（秒）。1→2→4→8→15で頭打ち。
 fn reconnect_delay_secs(attempt: u32) -> u64 {
     (1u64 << attempt.saturating_sub(1).min(4)).min(15)
@@ -390,6 +465,8 @@ async fn run_actor(
     let mut ever_joined = false;
     let mut room_full_since: Option<Instant> = None;
     let mut terminal_reason: Option<String> = None;
+    // 再接続中・入室確定前に送られたチャット（入室後にまとめて送る）。
+    let mut pending_chats: VecDeque<String> = VecDeque::new();
 
     // 切断したら同じ部屋へ自動で再入室する（Wi-Fi の瞬断対策）。
     'reconnect: loop {
@@ -413,6 +490,7 @@ async fn run_actor(
                     &mut pacer,
                     delay,
                     &gate,
+                    &mut pending_chats,
                 )
                 .await
                 {
@@ -478,11 +556,18 @@ async fn run_actor(
                 }
             }
             // 再接続待ちの間に共有が止められた場合も保持フレームを残さない
-            // （再開時に古い画面を送り直さないため）。
-            if !sharing && retained_screen.is_some() {
+            // （再開時に古い画面を送り直さないため）。停止→即再開で
+            // actor が停止状態を見ないまま再開状態に戻った場合も、
+            // 世代が合わない保持フレームはここで捨てる。
+            if retained_screen
+                .as_ref()
+                .is_some_and(|(gen, ..)| !sharing || !gate.screen_frame_current(*gen))
+            {
                 retained_screen = None;
                 last_screen_sent_at = None;
-                screen_keyframe_needed = false;
+                if !sharing {
+                    screen_keyframe_needed = false;
+                }
             }
             if gate.leave.load(Ordering::SeqCst) {
                 leave_requested = true;
@@ -515,32 +600,42 @@ async fn run_actor(
                                 let _ = out_tx.try_send(m);
                             }
                         }
+                        // 再接続中・入室確定前に送られたチャットを届ける。
+                        for text in pending_chats.drain(..) {
+                            let _ = out_tx.try_send(ClientMessage::Chat { text });
+                        }
                     }
                     let mut suppress_error_action = false;
                     if let ServerMessage::Error { code, message } = &msg {
-                        if code == "room_full"
-                            && joined_tx.is_none()
-                            && room_full_should_retry(
-                                ever_joined,
-                                room_full_since.map(|t| t.elapsed()),
-                            )
-                        {
-                            // 入室済み後の満員判定は、自分の残像 presence が
-                            // 原因のことがある。残像が消えるまで再接続で
-                            // 待つ（上限超過で下の終了経路へ）。エラー表示は
-                            // Reconnecting 表示に任せて毎回出さない。
-                            if room_full_since.is_none() {
-                                room_full_since = Some(Instant::now());
+                        match error_disposition(
+                            code,
+                            joined_tx.is_some(),
+                            ever_joined,
+                            room_full_since.map(|t| t.elapsed()),
+                        ) {
+                            ErrorDisposition::RetryRoomFull => {
+                                // 入室済み後の満員判定は、自分の残像 presence が
+                                // 原因のことがある。残像が消えるまで再接続で
+                                // 待つ（上限超過で下の終了経路へ）。エラー表示は
+                                // Reconnecting 表示に任せて毎回出さない。
+                                if room_full_since.is_none() {
+                                    room_full_since = Some(Instant::now());
+                                }
+                                suppress_error_action = true;
                             }
-                            suppress_error_action = true;
-                        } else if let Some(tx) = joined_tx.take() {
-                            let _ = tx.send(Err(message.clone()));
-                            join_rejected = true;
-                        } else if code == "room_full" {
-                            // 理由を Disconnected に載せて「切断しました」で
-                            // 上書きされないようにする。
-                            terminal_reason = Some(message.clone());
-                            join_rejected = true;
+                            ErrorDisposition::RejectJoin => {
+                                if let Some(tx) = joined_tx.take() {
+                                    let _ = tx.send(Err(message.clone()));
+                                }
+                                join_rejected = true;
+                            }
+                            ErrorDisposition::Terminal => {
+                                // 理由を Disconnected に載せて「切断しました」で
+                                // 上書きされないようにする。
+                                terminal_reason = Some(message.clone());
+                                join_rejected = true;
+                            }
+                            ErrorDisposition::ShowOnly => {}
                         }
                     }
                     if suppress_error_action {
@@ -624,11 +719,14 @@ async fn run_actor(
                             || last_screen_sent_at
                                 .map_or(true, |at| at.elapsed() >= SCREEN_KEEPALIVE_INTERVAL);
                         if due {
-                            if let Some((_gen, data, width, height)) = retained_screen.clone()
-                                .filter(|(gen, ..)| {
-                                    *gen == gate.screen_generation.load(Ordering::SeqCst)
-                                })
+                            if let Some((gen, data, width, height)) = retained_screen.clone()
+                                .filter(|(gen, ..)| gate.screen_frame_current(*gen))
                             {
+                                // エンコード・送信待ちの間に停止→再開されたら
+                                // 旧保持フレームを送り始めないよう、送信直前にも
+                                // 世代を確認する。
+                                let gate = gate.clone();
+                                let still_valid = move || gate.screen_frame_current(gen);
                                 if send_screen_frame(
                                     &mut peers,
                                     &mut h264_enc,
@@ -638,6 +736,7 @@ async fn run_actor(
                                     height,
                                     screen_keyframe_needed,
                                     &events,
+                                    &still_valid,
                                 )
                                 .await
                                 {
@@ -746,16 +845,18 @@ async fn run_actor(
                         }
                         Some(Command::ScreenBgra { data, width, height, generation }) => {
                             // 共有停止前に滞留していたフレームは捨てる。
-                            if !sharing
-                                || !gate.sharing.load(Ordering::SeqCst)
-                                || generation != gate.screen_generation.load(Ordering::SeqCst)
-                            { continue; }
+                            if !sharing || !gate.screen_frame_current(generation) {
+                                continue;
+                            }
                             // 相手がいない間も保持しておく（後入り者へ
                             // キーフレームで送り直すため）。参照共有なので
                             // 毎フレームのコピーは起きない。
                             retained_screen = Some((generation, data.clone(), width, height));
                             if peers.is_empty() { continue; }
                             if !pacer.should_send(Instant::now()) { continue; }
+                            let gate_check = gate.clone();
+                            let still_valid =
+                                move || gate_check.screen_frame_current(generation);
                             if send_screen_frame(
                                 &mut peers,
                                 &mut h264_enc,
@@ -765,13 +866,22 @@ async fn run_actor(
                                 height,
                                 screen_keyframe_needed,
                                 &events,
+                                &still_valid,
                             )
                             .await
-                                && gate.sharing.load(Ordering::SeqCst)
-                                && generation == gate.screen_generation.load(Ordering::SeqCst)
+                                && gate.screen_frame_current(generation)
                             {
                                 last_screen_sent_at = Some(Instant::now());
                                 screen_keyframe_needed = false;
+                            }
+                        }
+                        Some(Command::Chat(text)) => {
+                            if session.is_joined() {
+                                let _ = out_tx.try_send(ClientMessage::Chat { text });
+                            } else {
+                                // 入室確定前（再接続の claim 中など）は保持して
+                                // Joined 後に送る（黙って落とさない）。
+                                push_pending_chat(&mut pending_chats, text);
                             }
                         }
                         Some(Command::Leave) | None => {
@@ -820,6 +930,7 @@ async fn run_actor(
             &mut pacer,
             delay,
             &gate,
+            &mut pending_chats,
         )
         .await
         {
@@ -827,7 +938,14 @@ async fn run_actor(
         }
     }
 
-    let _ = events.try_send(CallEvent::Disconnected(terminal_reason));
+    // 終了理由（満員など）はイベントキュー満杯で落とさない。落とすと
+    // UI 側がチャネル終了を「理由なし切断」と解釈し「切断しました」で
+    // 理由を上書きしてしまう。UI が止まっている場合に備え上限付きで待つ。
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        events.send(CallEvent::Disconnected(terminal_reason)),
+    )
+    .await;
 }
 
 /// 画面フレームをエンコードして全ピアへ送る。送れたら true。
@@ -843,6 +961,7 @@ async fn send_screen_frame(
     height: u32,
     force_keyframe: bool,
     events: &mpsc::Sender<CallEvent>,
+    still_valid: &(dyn Fn() -> bool + Send + Sync),
 ) -> bool {
     if h264_enc.as_ref().map(|e| e.profile()) != Some(profile) {
         *h264_enc = H264Encoder::new(profile).ok();
@@ -855,12 +974,21 @@ async fn send_screen_frame(
     }
     match enc.encode_bgra(data, width, height) {
         Ok(annexb) if !annexb.is_empty() => {
+            // エンコード中に共有停止→再開されていたら、旧画面を
+            // 送り始めない（再開直後に一瞬旧画面が映るのを防ぐ）。
+            if !still_valid() {
+                return false;
+            }
             let sample = webrtc::media::Sample {
                 data: bytes::Bytes::from(annexb),
                 duration: Duration::from_secs_f64(1.0 / profile.max_fps as f64),
                 ..Default::default()
             };
             for peer in peers.values_mut() {
+                // 送信待ちの間に停止→再開されたら残りの相手へは送らない。
+                if !still_valid() {
+                    return false;
+                }
                 match peer.video_track.write_sample(&sample).await {
                     Ok(()) => peer.write_error_reported = false,
                     Err(e) => {
@@ -953,6 +1081,7 @@ async fn wait_or_leave(
     pacer: &mut FramePacer,
     delay_secs: u64,
     gate: &MediaGate,
+    pending_chats: &mut VecDeque<String>,
 ) -> bool {
     let deadline = tokio::time::sleep(Duration::from_secs(delay_secs));
     tokio::pin!(deadline);
@@ -970,6 +1099,8 @@ async fn wait_or_leave(
                 Some(Command::SetSharing(_, profile)) => {
                     pacer.set_profile(profile);
                 }
+                // 再接続待ちのチャットは捨てず、再入室後に送る。
+                Some(Command::Chat(text)) => push_pending_chat(pending_chats, text),
                 _ => {}
             }
         }
@@ -1148,6 +1279,17 @@ async fn handle_action(
         }
         SessionAction::ShowError { message } => {
             let _ = events.try_send(CallEvent::Error(message));
+        }
+        SessionAction::ChatReceived {
+            peer_id,
+            display_name,
+            text,
+        } => {
+            let _ = events.try_send(CallEvent::Chat {
+                peer_id,
+                display_name,
+                text,
+            });
         }
     }
 }
@@ -1716,6 +1858,90 @@ mod tests {
             true,
             Some(Duration::from_secs(151))
         ));
+    }
+
+    #[test]
+    fn error_disposition_preserves_room_full_reason() {
+        use ErrorDisposition::*;
+        // 入室前の満員は入室失敗として理由を返す（RejectJoin）。
+        assert_eq!(
+            error_disposition("room_full", true, false, None),
+            RejectJoin
+        );
+        // 入室済み後の満員は残像対策で再試行し、窓を過ぎたら理由付き終了。
+        assert_eq!(
+            error_disposition("room_full", false, true, None),
+            RetryRoomFull
+        );
+        assert_eq!(
+            error_disposition("room_full", false, true, Some(Duration::from_secs(90))),
+            RetryRoomFull
+        );
+        assert_eq!(
+            error_disposition("room_full", false, true, Some(Duration::from_secs(151))),
+            Terminal
+        );
+        // その他のエラー: 入室前は入室失敗、入室後は表示のみ。
+        assert_eq!(
+            error_disposition("broker_refused", true, false, None),
+            RejectJoin
+        );
+        assert_eq!(
+            error_disposition("broker_refused", false, true, None),
+            ShowOnly
+        );
+    }
+
+    #[test]
+    fn pending_chats_are_capped_dropping_oldest() {
+        let mut pending = VecDeque::new();
+        for i in 0..MAX_PENDING_CHATS + 5 {
+            push_pending_chat(&mut pending, format!("m{i}"));
+        }
+        assert_eq!(pending.len(), MAX_PENDING_CHATS);
+        assert_eq!(pending.front().map(String::as_str), Some("m5"));
+    }
+
+    #[test]
+    fn send_chat_validates_and_reports_queue_full() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(1);
+        let (_event_tx, event_rx) = mpsc::channel(1);
+        let handle = CallHandle {
+            cmd: cmd_tx,
+            gate: Arc::new(MediaGate::new(ScreenShareProfile::HD_60)),
+            events: event_rx,
+            peer_id: "peer-1".into(),
+            peers: Vec::new(),
+        };
+        assert!(!handle.send_chat("   "));
+        assert!(!handle.send_chat(&"あ".repeat(201)));
+        assert!(handle.send_chat("  👍 "));
+        match cmd_rx.try_recv() {
+            Ok(Command::Chat(text)) => assert_eq!(text, "👍"),
+            _ => panic!("chat command not queued"),
+        }
+        // キュー満杯なら false（UI は自分のログにも出さない）。
+        assert!(handle.send_chat("1"));
+        assert!(!handle.send_chat("2"));
+    }
+
+    #[test]
+    fn screen_frame_generation_invalidated_by_stop_and_restart() {
+        // 停止→即再開では世代が進み、停止前の保持フレームは送れない。
+        let gate = MediaGate::new(ScreenShareProfile::HD_60);
+        gate.sharing.store(true, Ordering::SeqCst);
+        let retained_generation = gate.screen_generation.load(Ordering::SeqCst);
+        assert!(gate.screen_frame_current(retained_generation));
+        // 停止
+        gate.sharing.store(false, Ordering::SeqCst);
+        gate.screen_generation.fetch_add(1, Ordering::SeqCst);
+        assert!(!gate.screen_frame_current(retained_generation));
+        // 即再開しても旧世代は戻らない
+        gate.sharing.store(true, Ordering::SeqCst);
+        gate.screen_generation.fetch_add(1, Ordering::SeqCst);
+        assert!(!gate.screen_frame_current(retained_generation));
+        let fresh = gate.screen_generation.load(Ordering::SeqCst);
+        assert!(gate.screen_frame_current(fresh));
     }
 
     #[test]

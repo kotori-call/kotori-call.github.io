@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-/// 疎通確認用バージョン文字列（例: "kotori-core 1.0.0-beta.3"）。
+/// 疎通確認用バージョン文字列（例: "kotori-core 1.0.0-beta.4"）。
 /// 返った文字列は kotori_free_string で解放すること。
 char *kotori_version(void);
 
@@ -30,6 +30,16 @@ bool kotori_join_room(const char *server_url, const char *room_code,
 void kotori_leave_room(void);
 
 void kotori_set_muted(bool muted);
+
+/// チャット（リアクション絵文字含む）を送る。制御文字除去・200文字
+/// までの整形は Rust 側でも行う。送れたら true（自分の文も
+/// kotori_poll_chat_message で返ってくる）。
+bool kotori_send_chat(const char *text);
+
+/// 未表示のチャットを1件取り出す。JSON 文字列
+/// {"name":"表示名","text":"本文","own":false} を返し、無ければ NULL。
+/// 返った文字列は kotori_free_string で解放すること。
+char *kotori_poll_chat_message(void);
 
 /// 画面共有の開始/停止を伝える（フレーム送信とは別）。
 /// iOS で実際に画面フレームを取るには ReplayKit の

@@ -4,7 +4,7 @@ import Foundation
 /// 通話ロジックは Rust 側（kotori-client）に置き、Swift は
 /// 権限・マイク/スピーカー・画面表示など Apple 固有処理だけを担当する。
 enum NativeBridge {
-    /// 疎通確認用。例: "kotori-core 1.0.0-beta.3"
+    /// 疎通確認用。例: "kotori-core 1.0.0-beta.4"
     static var version: String {
         takeString(kotori_version())
     }
@@ -34,6 +34,25 @@ enum NativeBridge {
 
     static func setMuted(_ muted: Bool) {
         kotori_set_muted(muted)
+    }
+
+    /// チャット（リアクション絵文字含む）を送る。送れたら true。
+    /// 自分の文も pollChatMessage で返ってくるので、表示はそちらに任せる。
+    static func sendChat(_ text: String) -> Bool {
+        text.withCString { kotori_send_chat($0) }
+    }
+
+    /// 未表示のチャットを1件取り出す。無ければ nil。
+    static func pollChatMessage() -> (name: String, text: String, own: Bool)? {
+        guard let pointer = kotori_poll_chat_message() else { return nil }
+        let json = takeString(pointer)
+        guard let data = json.data(using: .utf8),
+            let object = try? JSONSerialization.jsonObject(with: data),
+            let dict = object as? [String: Any],
+            let name = dict["name"] as? String,
+            let text = dict["text"] as? String
+        else { return nil }
+        return (name, text, dict["own"] as? Bool ?? false)
     }
 
     /// 画面共有の開始/停止を Rust 側へ伝える（フレーム送信とは別）。

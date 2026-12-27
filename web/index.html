@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.3 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.4 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -49,11 +49,21 @@
   button.fullscreenBtn{min-height:40px;padding:8px 14px;font-size:14px;flex:none}
   .videoFrame:fullscreen{width:100%;height:100%;border-radius:0}
   .videoFrame:-webkit-full-screen{width:100%;height:100%;border-radius:0}
+  ul#chatLog{list-style:none;padding:8px;margin:8px 0;border:1px solid var(--line);border-radius:10px;background:#fff;max-height:240px;overflow-y:auto}
+  ul#chatLog li{padding:4px 8px;margin:4px 0;border-radius:8px;word-break:break-word;white-space:pre-wrap}
+  ul#chatLog li.own{background:#EFE8D8;text-align:right}
+  ul#chatLog .chatName{font-weight:700;color:var(--green-d);margin-right:8px}
+  ul#chatLog li.own .chatName{color:var(--brown)}
+  .chatRow{display:flex;gap:10px;margin-top:10px}
+  .chatRow input{flex:1;min-width:0}
+  .chatRow button{flex:none;min-width:88px}
+  .reactionRow{display:flex;gap:10px;margin-top:10px}
+  .reactionRow button{flex:1;font-size:20px;padding:8px}
 </style>
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.3</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.4</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -90,6 +100,18 @@
     <p id="peerNotice" aria-live="polite"></p>
     <h2>参加者</h2>
     <ul id="peers"></ul>
+    <h2>チャット</h2>
+    <ul id="chatLog" aria-live="polite"></ul>
+    <div class="reactionRow">
+      <button type="button" class="reaction" data-reaction="👍" aria-label="👍を送る">👍</button>
+      <button type="button" class="reaction" data-reaction="❤️" aria-label="❤️を送る">❤️</button>
+      <button type="button" class="reaction" data-reaction="😂" aria-label="😂を送る">😂</button>
+      <button type="button" class="reaction" data-reaction="🐦" aria-label="🐦を送る">🐦</button>
+    </div>
+    <div class="chatRow">
+      <input id="chatInput" maxlength="200" placeholder="メッセージを入力（200文字まで）" autocomplete="off" aria-label="チャットメッセージ">
+      <button type="button" id="chatSend">送信</button>
+    </div>
     <div class="videos" id="videos"></div>
   </section>
 
@@ -109,10 +131,11 @@ const notice = (msg, gentle) => {
   el.textContent = msg || "";
   el.style.color = gentle ? "var(--green-d)" : "";
   if(noticeTimer){clearTimeout(noticeTimer);noticeTimer=null;}
-  // 穏やかな成功系は4秒で消す（エラーは対処できるよう残す）。
-  if(msg&&gentle)noticeTimer=setTimeout(function(){
+  // 穏やかな成功系は4秒、エラーも20秒で消す（古い通知を残さない。
+  // マイクの対処法など長く必要な案内は micState 側に残る）。
+  if(msg)noticeTimer=setTimeout(function(){
     if(el.textContent===msg)el.textContent="";
-  },4000);
+  },gentle?4000:20000);
 };
 
 // ---------- 古いブラウザ互換（MediaPad M5 / Android 9 の古いChrome対策） ----------
@@ -231,6 +254,29 @@ function remainingLength(len){const out=[];do{let b=len%128;len=Math.floor(len/1
 function mqttString(s){const b=enc.encode(s);return [b.length>>8,b.length&255,...b];}
 function mqttPacket(header,body){return new Uint8Array([header,...remainingLength(body.length),...body]);}
 
+// チャット本文の整形: 制御文字を除去し、前後空白を落として200文字まで。
+// 送信・受信の両方で使う（相手が細工した presence でも安全に表示できる）。
+function sanitizeChatText(text){
+  if(typeof text!=="string")return "";
+  var cleaned=text.replace(/[\u0000-\u001f\u007f-\u009f]/g,"").trim();
+  return [...cleaned].slice(0,200).join("");
+}
+// presence 内の chat:{seq,text} を検証する。不正なら null。
+// トップレベルと peer 内のどちらにあっても読めるようにする
+// （ネイティブ版と形式を揃えるための互換措置）。
+function parseChatField(payload){
+  var chat=null;
+  if(payload&&payload.chat)chat=payload.chat;
+  else if(payload&&payload.peer&&payload.peer.chat)chat=payload.peer.chat;
+  if(!chat||typeof chat!=="object")return null;
+  var seq=chat.seq;
+  if(typeof seq!=="number"||!isFinite(seq)||Math.floor(seq)!==seq||seq<0)
+    return null;
+  var text=sanitizeChatText(chat.text);
+  if(seq===0||!text)return {seq:seq,text:""};
+  return {seq:seq,text:text};
+}
+
 class MqttSignaling{
   constructor(serverUrl, room, displayName, handlers, initialState){
     this.room=room; this.displayName=displayName; this.h=handlers;
@@ -238,6 +284,14 @@ class MqttSignaling{
     this.base=`kotori-call/v1/${room}`;
     this.presenceTopic=`${this.base}/presence/${this.myId}`;
     this.me={peer_id:this.myId,display_name:displayName,muted:!!(initialState&&initialState.muted),sharing:!!(initialState&&initialState.sharing)};
+    // チャットは presence に chat:{seq,text} を載せて運ぶ。
+    // 再接続で作り直されても seq と直近本文を引き継ぐ（相手側は
+    // 新しい peer_id の初回 presence として基準記録だけするので
+    // 同じ文が再表示されることはない）。
+    this.chatSeq=(initialState&&initialState.chatSeq)||0;
+    this.chatText=(initialState&&initialState.chatText)||"";
+    this.chatSeen=new Map(); // peer_id -> 表示済み/基準の seq
+    this.pendingChats=[]; // 入室完了前に届いた分（入室後に表示）
     this.joinedAtMs=0; this.peers=new Map(); this.pending=[];
     this.seen=new Set(); this.buf=new Uint8Array(0);
     this.packetId=1; this.connacked=false; this.claimed=false; this.joined=false;
@@ -264,8 +318,23 @@ class MqttSignaling{
     this.send(mqttPacket(0x32|(retain?1:0),[...mqttString(topic),id>>8,id&255,...payload]));
   }
   publishPresence(){
-    const payload=enc.encode(JSON.stringify({peer:this.me,ts:Math.floor(Date.now()/1000),joined_at_ms:this.joinedAtMs}));
+    var body={peer:this.me,ts:Math.floor(Date.now()/1000),joined_at_ms:this.joinedAtMs};
+    if(this.chatSeq>0&&this.chatText){
+      // ネイティブ版（kotori-client）と同じトップレベル chat フィールド
+      body.chat={seq:this.chatSeq,text:this.chatText};
+    }
+    const payload=enc.encode(JSON.stringify(body));
     this.publish(this.presenceTopic,payload,true);
+  }
+  // チャット送信: seq を進めて presence を即 publish する。
+  // claim 前でも保持しておき、claim 時の presence に載る。
+  sendChat(text){
+    var cleaned=sanitizeChatText(text);
+    if(!cleaned)return false;
+    this.chatSeq++;
+    this.chatText=cleaned;
+    if(this.claimed)this.publishPresence();
+    return true;
   }
   onData(data){
     this.lastRx=Date.now();
@@ -330,6 +399,7 @@ class MqttSignaling{
     if(peerId===this.myId||!this.validId(peerId))return;
     if(payload.length===0){
       if(this.peers.delete(peerId)&&this.joined)this.h.onPeerLeft(peerId);
+      this.chatSeen.delete(peerId);
       this.pending=this.pending.filter(p=>p.from!==peerId);
       return;
     }
@@ -347,6 +417,20 @@ class MqttSignaling{
     if(!known&&this.peers.size>=32)return;
     const peer={peer_id:peerId,display_name:name,muted:!!p.peer.muted,sharing:!!p.peer.sharing};
     this.peers.set(peerId,{info:peer,lastSeen:Date.now(),joinedAtMs:known?known.joinedAtMs:joinedAt});
+    // チャット受信: peer ごとに seq で重複を弾く。初回 presence は
+    // 基準 seq の記録だけで表示しない（入室前から retained に残って
+    // いた古い文を再表示しないため）。以降 seq が進んだ分だけ表示。
+    var chat=parseChatField(p);
+    if(!this.chatSeen.has(peerId)){
+      this.chatSeen.set(peerId,chat?chat.seq:0);
+    }else if(chat&&chat.text&&chat.seq>this.chatSeen.get(peerId)){
+      this.chatSeen.set(peerId,chat.seq);
+      if(this.joined){
+        if(this.h.onChat)this.h.onChat(peerId,name,chat.text);
+      }else if(this.pendingChats.length<50){
+        this.pendingChats.push({peerId:peerId,name:name,text:chat.text});
+      }
+    }
     if(this.joined){
       if(!known){
         this.h.onPeerJoined(peer);
@@ -396,6 +480,9 @@ class MqttSignaling{
       this.joined=true;
       const existing=others.slice(0,MAX_PEERS-1).map(([id])=>this.peers.get(id).info);
       this.h.onJoined(this.myId,existing);
+      // 入室完了の直前に届いたチャットはここで表示する
+      var queuedChats=this.pendingChats; this.pendingChats=[];
+      if(this.h.onChat)for(const c of queuedChats)this.h.onChat(c.peerId,c.name,c.text);
       const rest=[];
       for(const s of this.pending){
         if(this.peers.has(s.from))this.h.onSignal(s.from,s.payload);else rest.push(s);
@@ -415,6 +502,7 @@ class MqttSignaling{
     for(const [id,e] of this.peers){
       if(now-e.lastSeen>15000){ // heartbeat 3秒の5回分で退出扱い
         this.peers.delete(id);
+        this.chatSeen.delete(id);
         this.pending=this.pending.filter(p=>p.from!==id);
         if(this.joined)this.h.onPeerLeft(id);
       }
@@ -473,6 +561,7 @@ const state={
   micPromise:null,meterToken:null,roomFullSince:0,roomFullRetry:false,meterRafId:null,meterUsesTimeout:false,
   iceExpiresAt:0,
   creatingPeers:new Map(),signalChains:new Map(),
+  chatSeq:0,chatText:"",
   audioCtx:null,dummyAudioCtx:null,ice:null,notifyAudioCtx:null,peerNoticeTimer:null,meLi:null
 };
 
@@ -656,6 +745,49 @@ function playNotifySound(joined){
     }
   }catch(e){}
 }
+// ---------- チャット表示（最新50件） ----------
+function appendChatMessage(name,text,own){
+  var log=$("chatLog");
+  if(!log)return;
+  var li=document.createElement("li");
+  if(own)li.className="own";
+  var nameEl=document.createElement("span");
+  nameEl.className="chatName";
+  nameEl.textContent=name; // textContent なのでHTMLとして解釈されない
+  li.appendChild(nameEl);
+  li.appendChild(document.createTextNode(text));
+  log.appendChild(li);
+  while(log.children.length>50)log.removeChild(log.children[0]);
+  log.scrollTop=log.scrollHeight;
+}
+function clearChatLog(){
+  var log=$("chatLog");
+  if(log)log.innerHTML="";
+  var input=$("chatInput");
+  if(input)input.value="";
+}
+// チャット送信（本文・リアクション共通）。送れたら true。
+function sendChatText(text){
+  var cleaned=sanitizeChatText(text);
+  if(!cleaned)return false;
+  if(!state.sig||!state.joined){
+    notice("いまは接続が切れてるよ。再接続したら送ってね");
+    return false;
+  }
+  if(!state.sig.sendChat(cleaned))return false;
+  // 再接続で sig が作り直されても seq が戻らないよう控える
+  state.chatSeq=state.sig.chatSeq;
+  state.chatText=state.sig.chatText;
+  appendChatMessage(state.name+"（自分）",cleaned,true);
+  return true;
+}
+function clearPeerNotice(){
+  clearTimeout(state.peerNoticeTimer);
+  state.peerNoticeTimer=null;
+  var el=$("peerNotice");
+  if(el)el.textContent="";
+}
+
 function notifyPeer(msg,joined){
   try{
     var el=$("peerNotice");
@@ -1173,6 +1305,8 @@ function backToLobby(msg){
   state.shareStarting=false; state.shareToken=null;
   if(state.sharing)stopShare();
   stopMic();
+  clearPeerNotice();
+  clearChatLog();
   $("room").classList.add("hidden");
   $("lobby").classList.remove("hidden");
   if(msg)notice(msg);
@@ -1222,6 +1356,10 @@ async function connect(){
         p.info=info;if(info.sharing)p.everShared=true;renderPeers();
       }
     },
+    onChat:(peerId,name,text)=>{
+      if(gen!==state.connectGen)return;
+      appendChatMessage(name,text,false);
+    },
     onSignal:(from,payload)=>{if(gen===state.connectGen)handleSignal(from,payload);},
     onError:msg=>{
       if(gen!==state.connectGen)return;
@@ -1256,7 +1394,8 @@ async function connect(){
       $("status").textContent=`切断されたよ。${wait}秒後に自動で再接続するね`;
       state.reconnectTimer=setTimeout(()=>{if(gen===state.connectGen)connect();},wait*1000);
     }
-  },{muted:effectiveMuted(),sharing:state.sharing});
+  },{muted:effectiveMuted(),sharing:state.sharing,
+     chatSeq:state.chatSeq,chatText:state.chatText});
   }catch(e){
     backToLobby("接続先URLが正しくないみたい。招待文を丸ごと貼り直してね");
     return;
@@ -1296,14 +1435,23 @@ async function enter(server,code){
     $("lobby").classList.add("hidden");
     $("room").classList.remove("hidden");
     $("roomCode").textContent=code;
-    $("peerNotice").textContent="";
+    clearPeerNotice();
+    clearChatLog();
+    state.chatSeq=0; state.chatText="";
     $("inviteText").value=inviteText();
     updateShareButton();
     await connect();
   }finally{
-    state.entering=false;
-    $("create").disabled=false; $("join").disabled=false;
-    $("cancelRow").classList.add("hidden");
+    // キャンセル／再入室で世代が進んでいたら、UIの後始末は
+    // キャンセル側・新しい入室側が済ませている。ここで触ると
+    // 新しい入室のボタン状態を壊すので何もしない。
+    // （マイク許可ダイアログ無応答で await が返らなくても、
+    // キャンセル側が即座にUIを戻すので詰まらない）
+    if(myGen===state.enterGen){
+      state.entering=false;
+      $("create").disabled=false; $("join").disabled=false;
+      $("cancelRow").classList.add("hidden");
+    }
   }
 }
 function inviteText(){
@@ -1335,11 +1483,31 @@ function updateShareButton(){
 }
 
 $("cancelEnter").onclick=()=>{
-  // マイク許可ダイアログ無応答でも詰まないよう、世代を進めて離脱する。
+  // マイク許可ダイアログ無応答でも詰まらないよう、世代を進めて離脱し、
+  // UIも即座に戻す（enter の await が返るのを待たない。以前は
+  // getUserMedia が解決するまでボタンが無効のままだった）。
   // getUserMedia自体は止められないが、解決時に世代不一致で止める。
   state.enterGen=(state.enterGen||0)+1;
   state.leaving=true;
   state.micPromise=null;
+  state.entering=false;
+  $("create").disabled=false; $("join").disabled=false;
+  $("cancelRow").classList.add("hidden");
+  if(state.sig||state.joined||!$("room").classList.contains("hidden")){
+    // マイク取得を過ぎて接続中／入室済みだったら退出と同じ後始末をする
+    state.connectGen++;
+    clearTimeout(state.reconnectTimer);
+    state.shareStarting=false; state.shareToken=null;
+    if(state.sharing)stopShare();
+    if(state.sig){state.sig.leave();state.sig=null;}
+    state.joined=false;
+    clearPeers();
+    stopMic();
+    clearPeerNotice();
+    clearChatLog();
+    $("room").classList.add("hidden");
+    $("lobby").classList.remove("hidden");
+  }
   notice("キャンセルしたよ",true);
 };
 $("create").onclick=()=>{enter(PUBLIC_URL,generateCode()).catch(e=>notice("部屋を作れなかったよ: "+(e&&e.message?e.message:e)));};
@@ -1492,11 +1660,33 @@ $("leave").onclick=()=>{
   state.joined=false;
   clearPeers();
   stopMic(); // マイクとメーターを止める（ミュート状態は保持）
-  $("peerNotice").textContent="";
+  clearPeerNotice();
+  clearChatLog();
   $("room").classList.add("hidden");
   $("lobby").classList.remove("hidden");
   notice("退出したよ。またね🐦",true);
 };
+// チャット送信: ボタンと Enter（IME変換確定の Enter では送らない）
+function submitChatInput(){
+  var input=$("chatInput");
+  if(sendChatText(input.value))input.value="";
+}
+$("chatSend").onclick=submitChatInput;
+$("chatInput").addEventListener("keydown",function(e){
+  if(e.isComposing||e.keyCode===229)return; // IME変換中
+  if(e.key==="Enter"||e.keyCode===13){
+    e.preventDefault();
+    submitChatInput();
+  }
+});
+(function(){
+  var buttons=document.querySelectorAll(".reaction");
+  for(var i=0;i<buttons.length;i++){
+    buttons[i].onclick=function(){
+      sendChatText(this.getAttribute("data-reaction"));
+    };
+  }
+})();
 // 通知音の AudioContext はユーザー操作後に作る／再開する
 document.addEventListener("pointerdown",unlockNotifyAudio);
 document.addEventListener("keydown",unlockNotifyAudio);

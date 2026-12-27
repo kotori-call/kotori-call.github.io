@@ -193,6 +193,7 @@ class CallService : Service() {
                 stopSharing()
                 isShareStarting = false
                 isInCall = false
+                clearError()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -255,13 +256,18 @@ class CallService : Service() {
         stopSharing()
         isShareStarting = false
         setError(message)
-        downgradeOrStop()
+        // 直前に置いた共有失敗メッセージは消さない。
+        downgradeOrStop(clearStaleError = false)
     }
 
     /** 共有を止めた後、通話中なら microphone のみの前面サービスを維持する。 */
-    private fun downgradeOrStop() {
+    private fun downgradeOrStop(clearStaleError: Boolean = true) {
         if (isInCall) {
-            if (!startForegroundWithTypes(sharing = false)) {
+            if (startForegroundWithTypes(sharing = false)) {
+                // 共有停止・通話継続が成立したら、UIが破棄中に溜まった
+                // 古い失敗メッセージを後から表示しない。
+                if (clearStaleError) clearError()
+            } else {
                 isInCall = false
                 setError(
                     "⚠ 通話中の前面サービスを維持できませんでした。" +
@@ -709,6 +715,8 @@ class CallService : Service() {
 
         /** 退出時に前面サービスを止める（共有中でも一緒に止まる）。 */
         fun stopCall(context: Context) {
+            // 通話終了後は溜まった失敗メッセージを表示しない。
+            clearError()
             if (!isInCall && !isSharing && !isShareStarting) {
                 // 動いていないはずだが、念のため残骸だけ片付ける。
                 try {

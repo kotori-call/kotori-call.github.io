@@ -2,6 +2,14 @@ import AVFoundation
 import Foundation
 import UIKit
 
+/// チャット1件（最新50件まで表示）。
+struct ChatMessage: Identifiable {
+    let id = UUID()
+    let name: String
+    let text: String
+    let own: Bool
+}
+
 /// 通話画面の状態。Rust コア（NativeBridge）との橋渡しをする。
 @MainActor
 final class CallViewModel: ObservableObject {
@@ -21,9 +29,19 @@ final class CallViewModel: ObservableObject {
     @Published private(set) var remoteImage: UIImage?
     /// NO INPUT SIGNAL 表示の要否（Rust 側判定。未共有時は false）。
     @Published private(set) var showNoInput = false
-    @Published var message: String?
-    /// 入室・退出の通知（直近1件）。無ければ nil。
-    @Published private(set) var notice: String?
+    /// お知らせ・エラー表示。古い文が残らないよう自動で消える
+    /// （成功系は4秒、その他は10秒。マイク拒否の案内ボタンは別管理）。
+    @Published var message: String? {
+        didSet { scheduleMessageClear() }
+    }
+    /// 入室・退出の通知（直近1件）。無ければ nil。6秒で自動で消える。
+    @Published private(set) var notice: String? {
+        didSet { scheduleNoticeClear() }
+    }
+    /// チャットログ（最新50件）。
+    @Published private(set) var chatMessages: [ChatMessage] = []
+    /// チャット入力欄。
+    @Published var chatDraft = ""
     /// 接続状態の要約（接続済／接続中の人数。遅延計測は無いので出さない）。
     @Published private(set) var connectionSummary = ""
     /// 全体音量 0.0〜1.0。変更で即 AudioEngine へ反映し、次回起動でも保持。
@@ -51,6 +69,74 @@ final class CallViewModel: ObservableObject {
     /// 前回確認した相手の表示名一覧。nil は基準未取得
     /// （入室直後の既存参加者を入室通知にしない）。
     private var knownPeers: [String]?
+    /// message / notice の自動消去タスク（新しい表示で差し替える）。
+    private var messageClearTask: Task<Void, Never>?
+    private var noticeClearTask: Task<Void, Never>?
+
+    /// message が古くならないよう期限で消す。同じ文の再表示でも
+    /// didSet でタスクを作り直すので、前の期限で消えることはない。
+    private func scheduleMessageClear() {
+        messageClearTask?.cancel()
+        guard let current = message else { return }
+        let gentle = current.contains("コピーしました")
+            || current.contains("読み取りました")
+            || current.contains("キャンセルしました")
+        let seconds: UInt64 = gentle ? 4 : 10
+        messageClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: seconds * 1_000_000_000)
+            guard !Task.isCancelled, let self, self.message == current else { return }
+            self.message = nil
+        }
+    }
+
+    private func scheduleNoticeClear() {
+        noticeClearTask?.cancel()
+        guard let current = notice else { return }
+        noticeClearTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self, self.notice == current else { return }
+            self.notice = nil
+        }
+    }
+
+    /// チャット送信（入力欄）。送れたら入力欄を空にする。
+    func sendChat() {
+        if sendChatText(chatDraft) {
+            chatDraft = ""
+        }
+    }
+
+    /// リアクション送信（入力欄の文は消さない）。
+    func sendReaction(_ emoji: String) {
+        _ = sendChatText(emoji)
+    }
+
+    private func sendChatText(_ raw: String) -> Bool {
+        // 制御文字除去・200文字まで（Rust 側でも同じ整形をする）。
+        let cleaned = String(
+            raw.components(separatedBy: .controlCharacters).joined()
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .prefix(200))
+        guard !cleaned.isEmpty else { return false }
+        guard isInRoom, NativeBridge.sendChat(cleaned) else {
+            message = "チャットを送れなかったよ。接続を確認してもう一度試してね"
+            return false
+        }
+        // 自分の文の表示は Rust ログ経由（poll）で届く。
+        drainChatMessages()
+        return true
+    }
+
+    /// Rust 側に溜まったチャットを取り出してログへ足す（最新50件）。
+    private func drainChatMessages() {
+        while let received = NativeBridge.pollChatMessage() {
+            chatMessages.append(
+                ChatMessage(name: received.name, text: received.text, own: received.own))
+            if chatMessages.count > 50 {
+                chatMessages.removeFirst(chatMessages.count - 50)
+            }
+        }
+    }
 
     init() {
         // 過去に保存された表示名が残っていても初期表示されないよう消す。
@@ -182,6 +268,8 @@ final class CallViewModel: ObservableObject {
                     // 入室時点の参加者を基準にし、以降の増減だけ通知する。
                     self.knownPeers = nil
                     self.notice = nil
+                    self.chatMessages = []
+                    self.chatDraft = ""
                     self.connectionSummary = self.summarizeConnection(
                         self.parsePeers(self.statusText))
                     self.startAudioAndTimers()
@@ -213,6 +301,9 @@ final class CallViewModel: ObservableObject {
         lastVideoEpoch = nil
         knownPeers = nil
         notice = nil
+        message = nil
+        chatMessages = []
+        chatDraft = ""
         connectionSummary = ""
         // 退出完了までは「退出中…」を表示し、入室ボタンを止める。
         // 先に再入室できると、遅れて終わる退出処理（Rust 側の
@@ -430,11 +521,16 @@ final class CallViewModel: ObservableObject {
             lastVideoEpoch = nil
             knownPeers = nil
             notice = nil
+            message = nil
+            chatMessages = []
+            chatDraft = ""
             connectionSummary = ""
         }
     }
 
     private func refreshVideo() {
+        // チャットは映像タイマー（約30fps）で拾って表示遅延を小さくする。
+        drainChatMessages()
         // 画面スロットの持ち主が変わったら古い画面（残像）を消す。
         let epoch = NativeBridge.videoEpoch
         if epoch != lastVideoEpoch {

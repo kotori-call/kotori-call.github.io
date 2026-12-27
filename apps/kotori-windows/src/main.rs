@@ -11,7 +11,7 @@
 mod audio;
 mod screen;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
 use std::sync::Arc;
@@ -22,7 +22,9 @@ use kotori_core::{
     is_tailscale_ipv4, pick_invite_ipv4, AdaptiveController, DeviceTier, InviteKind,
     ScreenShareProfile,
 };
-use kotori_protocol::{Invite, PeerInfo, RoomCode, PUBLIC_SIGNALING_URL};
+use kotori_protocol::{
+    validate_chat_text, Invite, PeerInfo, RoomCode, MAX_CHAT_TEXT_CHARS, PUBLIC_SIGNALING_URL,
+};
 
 /// 内蔵シグナリングサーバーのポート（「部屋を作る」用）。
 const HOST_PORT: u16 = 8080;
@@ -463,6 +465,9 @@ enum UiCommand {
     SetSharing(bool, ScreenShareProfile, u64),
     AudioPcm(u64, Vec<i16>),
     ScreenBgra(u64, Vec<u8>, u32, u32),
+    /// チャット送信（リアクション絵文字含む）。実際に送れたら
+    /// UiEvent::ChatSent が返り、UI はそこで自分のログへ出す。
+    SendChat(String),
 }
 
 /// 通話スレッド → UI への通知。
@@ -484,6 +489,13 @@ enum UiEvent {
     /// 相手の画面（送信者の peer_id, 幅, 高さ, RGBA）。送信者ごとに分ける。
     RemoteVideo(String, u32, u32, Vec<u8>),
     Status(String),
+    /// 相手からのチャット。
+    Chat {
+        display_name: String,
+        text: String,
+    },
+    /// 自分のチャットが実際に送れた（自分のログ表示用）。
+    ChatSent(String),
     /// 友達に伝える接続先（ws://<このPCのIP>:8080/ws）と、その種類。
     InviteUrl(String, InviteKind),
     /// 切断。入室失敗などの理由があれば表示する（無ければ「切断しました」）。
@@ -492,6 +504,31 @@ enum UiEvent {
 
 /// 入室・退出通知を表示しておく時間。
 const NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// チャットログに残す件数（最新50件）。
+const CHAT_LOG_MAX: usize = 50;
+
+/// チャットログへ1件積み、最新 [`CHAT_LOG_MAX`] 件だけ残す。
+fn push_chat_log(log: &mut VecDeque<(String, String)>, display_name: String, text: String) {
+    log.push_back((display_name, text));
+    while log.len() > CHAT_LOG_MAX {
+        log.pop_front();
+    }
+}
+
+/// M/V ショートカットを効かせてよいか。テキスト入力欄（チャット入力欄
+/// 含む）フォーカス中は `wants_keyboard_input` が true になり、
+/// 入力中の m / v でミュートやプッシュトゥトークが暴発しない。
+fn shortcuts_enabled(wants_keyboard_input: bool, modified: bool) -> bool {
+    !wants_keyboard_input && !modified
+}
+
+/// 切断イベントを画面へ反映してよいか。理由付き切断（満員など）の後に
+/// 遅れて届いた理由なし切断で、理由表示を「切断しました」に
+/// 上書きしないための判定。
+fn should_apply_disconnected(joined: bool, connecting: bool, has_reason: bool) -> bool {
+    has_reason || joined || connecting
+}
 
 /// 実際にマイクが止まっているか。Vキー（プッシュトゥトーク）を
 /// 押してる間はミュート中でも話せて、離すと元のミュート状態へ戻る。
@@ -667,6 +704,10 @@ struct KotoriApp {
     font_warning: Option<String>,
     /// 表示名が空のまま作成／入室しようとした時のエラー（入力欄のすぐ下に出す）。
     name_error: Option<String>,
+    /// チャットログ（表示名, 本文）。最新50件。
+    chat_log: VecDeque<(String, String)>,
+    /// チャット入力欄。
+    chat_input: String,
 }
 
 impl Default for KotoriApp {
@@ -678,6 +719,8 @@ impl Default for KotoriApp {
         let mic_in_flight = InFlightLimiter::new(MIC_IN_FLIGHT);
         let screen_in_flight = InFlightLimiter::new(SCREEN_IN_FLIGHT);
         let screen_resend = Arc::new(AtomicBool::new(false));
+        let mic_gate = MediaGate::new();
+        let screen_gate = MediaGate::new();
         spawn_call_thread(
             cmd_rx,
             event_tx,
@@ -685,6 +728,8 @@ impl Default for KotoriApp {
             mic_in_flight.clone(),
             screen_in_flight.clone(),
             screen_resend.clone(),
+            mic_gate.clone(),
+            screen_gate.clone(),
         );
         Self {
             server_url: PUBLIC_SIGNALING_URL.into(),
@@ -726,8 +771,8 @@ impl Default for KotoriApp {
             speaking_peers: HashSet::new(),
             cmd_tx,
             event_rx,
-            mic_gate: MediaGate::new(),
-            screen_gate: MediaGate::new(),
+            mic_gate,
+            screen_gate,
             mic_in_flight,
             screen_in_flight,
             playback,
@@ -746,6 +791,8 @@ impl Default for KotoriApp {
             ever_shared: std::collections::BTreeSet::new(),
             font_warning: None,
             name_error: None,
+            chat_log: VecDeque::new(),
+            chat_input: String::new(),
         }
     }
 }
@@ -1008,6 +1055,7 @@ fn keyframe_variant_profile(profile: ScreenShareProfile, variant: bool) -> Scree
 }
 
 /// 通話スレッド: tokio ランタイムで kotori-client を回す。
+#[allow(clippy::too_many_arguments)]
 fn spawn_call_thread(
     cmd_rx: Receiver<UiCommand>,
     event_tx: Sender<UiEvent>,
@@ -1016,6 +1064,8 @@ fn spawn_call_thread(
     mic_in_flight: Arc<InFlightLimiter>,
     screen_in_flight: Arc<InFlightLimiter>,
     screen_resend: Arc<AtomicBool>,
+    mic_gate: Arc<MediaGate>,
+    screen_gate: Arc<MediaGate>,
 ) {
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1038,6 +1088,9 @@ fn spawn_call_thread(
             // 互いの P フレームを参照して映像が混線・崩壊する。
             let mut decoders: BTreeMap<String, kotori_client::media::H264Decoder> =
                 BTreeMap::new();
+            // クライアント側コマンドキュー満杯で送れなかったチャット。
+            // 少し待って送り直し、送れたら ChatSent で UI へ知らせる。
+            let mut pending_chats: VecDeque<String> = VecDeque::new();
             // std mpsc を tokio 側で受けるための橋渡し
             let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::unbounded_channel();
             std::thread::spawn(move || {
@@ -1047,6 +1100,22 @@ fn spawn_call_thread(
                     }
                 }
             });
+            // 保留チャットを送れるだけ送る。送れた分は ChatSent で
+            // UI へ返し、そこで自分のログへ出す（送れていないのに
+            // ログへ出して「届いたつもり」にならないため）。
+            macro_rules! flush_pending_chats {
+                () => {{
+                    while let Some(text) = pending_chats.front() {
+                        match &handle {
+                            Some(h) if h.send_chat(text) => {
+                                let text = pending_chats.pop_front().unwrap();
+                                let _ = event_tx.send(UiEvent::ChatSent(text));
+                            }
+                            _ => break,
+                        }
+                    }
+                }};
+            }
             loop {
                 tokio::select! {
                     cmd = bridge_rx.recv() => {
@@ -1134,12 +1203,19 @@ fn spawn_call_thread(
                                 screen_epoch = None;
                                 sharing_state = None;
                                 decoders.clear();
-                                if let Some(h) = handle.take() { h.leave(); }
+                                pending_chats.clear();
+                                let had_handle = handle.take();
+                                if let Some(h) = &had_handle { h.leave(); }
                                 // 接続中なら入室をキャンセル扱いにし、UIは即
                                 // 切断表示へ戻す。入室が後から成功しても
                                 // 回収時に即退出させるので幽霊入室しない。
-                                joins.cancel_active();
-                                let _ = event_tx.send(UiEvent::Disconnected(None));
+                                let cancelled = joins.cancel_active();
+                                // 既に切断済み（満員などの理由表示中）に遅れて
+                                // 来た Leave で、理由を「切断しました」に
+                                // 上書きしない。
+                                if had_handle.is_some() || cancelled {
+                                    let _ = event_tx.send(UiEvent::Disconnected(None));
+                                }
                             }
                             Some(UiCommand::SetMuted(m)) => {
                                 if let Some(h) = &handle { h.set_muted(m); }
@@ -1191,15 +1267,40 @@ fn spawn_call_thread(
                             }
                             Some(UiCommand::AudioPcm(epoch, pcm)) => {
                                 mic_in_flight.release();
-                                if audio_epoch == Some(epoch) {
+                                // キュー滞留中に退出→再入室していたら、
+                                // 旧世代の音声を新セッションへ送らない。
+                                // （audio_epoch は滞留したコマンドより後ろの
+                                // 退出コマンドでしか変わらないため、現在の
+                                // ゲート状態でも確認する）
+                                if audio_epoch == Some(epoch) && mic_gate.accepts(epoch) {
                                     if let Some(h) = &handle { h.send_audio_pcm(pcm); }
                                 }
                             }
                             Some(UiCommand::ScreenBgra(epoch, data, w, h)) => {
                                 screen_in_flight.release();
-                                if screen_epoch == Some(epoch) {
+                                // 共有停止→即再開の間にキューへ滞留していた
+                                // 旧フレームを、再開後の新しい世代として
+                                // 送ってしまわないよう、処理時点のゲートでも
+                                // 世代を確認する（screen_epoch だけでは、
+                                // 滞留フレームより後ろにある停止コマンドを
+                                // まだ処理していないため旧世代に見える）。
+                                if screen_epoch == Some(epoch) && screen_gate.accepts(epoch) {
                                     if let Some(handle) = &handle {
                                         handle.send_screen_bgra(data, w, h);
+                                    }
+                                }
+                            }
+                            Some(UiCommand::SendChat(text)) => {
+                                match validate_chat_text(&text) {
+                                    Some(text) if handle.is_some() => {
+                                        pending_chats.push_back(text);
+                                        flush_pending_chats!();
+                                    }
+                                    _ => {
+                                        let _ = event_tx.send(UiEvent::Status(
+                                            "チャットを送れませんでした（部屋に入ってから送ってね）"
+                                                .into(),
+                                        ));
                                     }
                                 }
                             }
@@ -1231,6 +1332,7 @@ fn spawn_call_thread(
                                     let peers = h.peers.clone();
                                     handle = Some(h);
                                     let _ = event_tx.send(UiEvent::Joined(peers));
+                                    flush_pending_chats!();
                                     if let Some((url, kind)) = invite {
                                         let _ = event_tx.send(UiEvent::InviteUrl(url, kind));
                                     }
@@ -1252,6 +1354,12 @@ fn spawn_call_thread(
                                 }
                             }
                         }
+                    }
+                    // キュー満杯で保留したチャットの送り直し。
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)),
+                        if !pending_chats.is_empty() =>
+                    {
+                        flush_pending_chats!();
                     }
                     event = async {
                         match &mut handle {
@@ -1324,8 +1432,12 @@ fn spawn_call_thread(
                             Some(CallEvent::Error(e)) => {
                                 let _ = event_tx.send(UiEvent::Status(e));
                             }
+                            Some(CallEvent::Chat { display_name, text, .. }) => {
+                                let _ = event_tx.send(UiEvent::Chat { display_name, text });
+                            }
                             Some(CallEvent::Disconnected(reason)) => {
                                 handle = None;
+                                pending_chats.clear();
                                 audio_epoch = None;
                                 screen_epoch = None;
                                 sharing_state = None;
@@ -1337,6 +1449,7 @@ fn spawn_call_thread(
                                 decoders.clear();
                                 // 自動再接続で再入室したとき参加者一覧を更新する
                                 let _ = event_tx.send(UiEvent::Joined(peers));
+                                flush_pending_chats!();
                             }
                             None => {
                                 // イベントが尽きたら UI を入室中のまま固まらせない
@@ -1387,6 +1500,21 @@ impl KotoriApp {
             self.ptt_held = held;
             self.sync_muted();
         }
+    }
+
+    /// チャット／リアクションを送る。検証を通って通話スレッドへ
+    /// 渡せたら true（入力欄を空にしてよい）。自分のログ表示は
+    /// 実際に送れた時（UiEvent::ChatSent）に回す。
+    fn send_chat(&mut self, text: &str) -> bool {
+        if !self.joined {
+            self.status = "チャットは部屋に入ってから送れるよ".into();
+            return false;
+        }
+        let Some(text) = validate_chat_text(text) else {
+            self.status = format!("チャットは1〜{MAX_CHAT_TEXT_CHARS}文字で入れてね");
+            return false;
+        };
+        self.cmd_tx.send(UiCommand::SendChat(text)).is_ok()
     }
 
     /// 入室・退出などの一時通知を積む（古いものから最大4件）。
@@ -1466,7 +1594,9 @@ impl KotoriApp {
             self.set_fullscreen_peer(ctx, None);
             return;
         }
-        if ctx.wants_keyboard_input() || modified {
+        // チャット入力欄を含むテキスト入力中は M/V を効かせない
+        // （入力中の m / v でミュート等が暴発しないため）。
+        if !shortcuts_enabled(ctx.wants_keyboard_input(), modified) {
             // 入力欄へ移った等でVを押しっぱなし扱いにしない。
             self.set_ptt_held(false);
             return;
@@ -1700,6 +1830,21 @@ impl KotoriApp {
                     self.last_remote_frame_at = Some(std::time::Instant::now());
                 }
                 UiEvent::Status(s) => self.status = s,
+                UiEvent::Chat { display_name, text } => {
+                    // 全画面表示中はチャット欄が見えないので通知でも出す。
+                    if self.fullscreen_peer.is_some() {
+                        self.push_notice(format!("💬 {display_name}: {text}"));
+                    }
+                    push_chat_log(&mut self.chat_log, display_name, text);
+                }
+                UiEvent::ChatSent(text) => {
+                    let name = if self.self_name.is_empty() {
+                        "テスト".to_string()
+                    } else {
+                        self.self_name.clone()
+                    };
+                    push_chat_log(&mut self.chat_log, name, text);
+                }
                 UiEvent::InviteUrl(url, kind) => {
                     // 退出後の再入室が別部屋（公開ブローカー）へ行かないよう
                     // 接続先欄も実際の部屋の接続先に合わせる（LAN作成時）。
@@ -1707,7 +1852,15 @@ impl KotoriApp {
                     self.invite_url = Some(url);
                     self.invite_kind = Some(kind);
                 }
-                UiEvent::Disconnected(reason) => {
+                // 理由付き切断（満員など）の後に遅れて届いた理由なし切断で
+                // 理由表示を「切断しました」に上書きしない。
+                UiEvent::Disconnected(reason)
+                    if should_apply_disconnected(
+                        self.joined,
+                        self.connecting,
+                        reason.is_some(),
+                    ) =>
+                {
                     self.ptt_held = false;
                     self.reconnecting = false;
                     self.connected_peers.clear();
@@ -1740,6 +1893,7 @@ impl KotoriApp {
                     let notice = self.status.clone();
                     self.push_notice(format!("👋 {notice}"));
                 }
+                UiEvent::Disconnected(_) => {}
             }
             ctx.request_repaint();
         }
@@ -2260,6 +2414,7 @@ impl eframe::App for KotoriApp {
                         self.invite_kind = Some(InviteKind::Public);
                         self.mic_gate.close();
                         self.screen_gate.close();
+                        self.chat_log.clear();
                         self.connecting = true;
                         self.status = "ログイン不要モードで部屋を作っています…".into();
                         let _ = self.cmd_tx.send(UiCommand::Join {
@@ -2282,6 +2437,7 @@ impl eframe::App for KotoriApp {
                         self.status = "接続中…".into();
                         self.mic_gate.close();
                         self.screen_gate.close();
+                        self.chat_log.clear();
                         self.connecting = true;
                         let _ = self.cmd_tx.send(UiCommand::Join {
                             server_url: self.server_url.clone(),
@@ -2584,6 +2740,57 @@ impl eframe::App for KotoriApp {
                 }
             }
 
+            // チャット（リアクション絵文字もチャットとして送る）。
+            ui.separator();
+            ui.label("💬 チャット");
+            egui::ScrollArea::vertical()
+                .id_salt("kotori-chat-log")
+                .max_height(180.0)
+                .auto_shrink([false, true])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if self.chat_log.is_empty() {
+                        ui.small("（まだメッセージはありません）");
+                    }
+                    for (name, text) in &self.chat_log {
+                        ui.label(format!("{name}: {text}"));
+                    }
+                });
+            ui.add_enabled_ui(self.joined, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("リアクション:");
+                    for emoji in ["👍", "❤️", "😂", "🐦"] {
+                        if ui.button(emoji).clicked() {
+                            self.send_chat(emoji);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.chat_input)
+                            .id(egui::Id::new("kotori-chat-input"))
+                            .hint_text("メッセージを入力（Enterで送信）")
+                            .char_limit(MAX_CHAT_TEXT_CHARS)
+                            .desired_width((ui.available_width() - 90.0).max(120.0)),
+                    );
+                    let enter_pressed = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if enter_pressed || ui.button("送信").clicked() {
+                        let text = self.chat_input.clone();
+                        if self.send_chat(&text) {
+                            self.chat_input.clear();
+                        }
+                        if enter_pressed {
+                            // 続けて打てるようフォーカスを戻す。
+                            response.request_focus();
+                        }
+                    }
+                });
+            });
+            if !self.joined {
+                ui.small("部屋に入るとチャットできるよ");
+            }
+
             // 共有中の相手ごとに画面を表示する（同時共有でも並んで見える）。
             // 共有状態が届く前に来たフレームは、状態が届くまで出さない。
             let mut shown_screen = false;
@@ -2670,6 +2877,7 @@ impl eframe::App for KotoriApp {
                             self.hosting = true;
                             self.mic_gate.close();
                             self.screen_gate.close();
+                            self.chat_log.clear();
                             self.connecting = true;
                             self.status = "LANで部屋を作っています…".into();
                             let _ = self.cmd_tx.send(UiCommand::CreateRoom {
@@ -2998,6 +3206,52 @@ mod tests {
         gate.open();
         assert!(gate.accepts(epoch2));
         assert!(!gate.accepts(epoch));
+    }
+
+    #[test]
+    fn chat_log_keeps_latest_fifty() {
+        let mut log = VecDeque::new();
+        for i in 0..CHAT_LOG_MAX + 10 {
+            push_chat_log(&mut log, "あお".into(), format!("m{i}"));
+        }
+        assert_eq!(log.len(), CHAT_LOG_MAX);
+        assert_eq!(log.front().unwrap().1, "m10");
+        assert_eq!(log.back().unwrap().1, format!("m{}", CHAT_LOG_MAX + 9));
+    }
+
+    #[test]
+    fn shortcuts_disabled_while_typing_in_chat_input() {
+        // チャット入力欄フォーカス中は wants_keyboard_input が true になり
+        // M/V ショートカットが効かない（入力中の m / v を邪魔しない）。
+        assert!(!shortcuts_enabled(true, false));
+        assert!(!shortcuts_enabled(false, true));
+        assert!(shortcuts_enabled(false, false));
+    }
+
+    #[test]
+    fn reasonless_disconnect_does_not_overwrite_reason() {
+        // 理由付き切断（満員など）は常に対象。理由なしは入室中／接続中の
+        // 時だけ対象で、切断済み状態へ遅れて来た分は理由表示を上書きしない。
+        assert!(should_apply_disconnected(false, false, true));
+        assert!(should_apply_disconnected(true, false, false));
+        assert!(should_apply_disconnected(false, true, false));
+        assert!(!should_apply_disconnected(false, false, false));
+    }
+
+    #[test]
+    fn stale_screen_frame_rejected_after_stop_and_restart() {
+        // 共有停止→即再開: キューに滞留していた旧世代フレームは、
+        // 通話スレッドが処理する時点でゲートに弾かれる
+        // （再開後の新しい世代として送られない）。
+        let gate = MediaGate::new();
+        let epoch = gate.begin();
+        gate.open();
+        assert!(gate.accepts(epoch));
+        gate.close(); // 停止
+        let epoch2 = gate.begin(); // 即再開
+        gate.open();
+        assert!(!gate.accepts(epoch), "旧保持フレームは再開後に送らない");
+        assert!(gate.accepts(epoch2));
     }
 
     #[test]

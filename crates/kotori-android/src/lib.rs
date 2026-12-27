@@ -10,7 +10,7 @@
 //!   バックグラウンドスレッドから呼ぶこと。
 //! - 受信イベントは tokio タスクで受け、共有状態（ステータス文字列の元、
 //!   再生用PCMバッファ、最新RGBAフレーム）に溜める。
-//! - Kotlin 側は pollAudioPcm / pollVideoFrame / statusText で取り出す。
+//! - Kotlin 側は pollAudioPcm / pollVideoFrame / statusText / chatLog で取り出す。
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +40,10 @@ const MIN_SCREEN_INTERVAL: Duration = Duration::from_millis(16);
 /// 共有中でもこの時間フレームが来なければ NO INPUT SIGNAL とする。
 /// 送信側 keepalive（約1.2秒間隔）で静止画面でもフレームは届く前提。
 const NO_INPUT_FRAME_TIMEOUT: Duration = Duration::from_secs(4);
+/// チャットログの保持件数（最新50件）。Activity再生成でもRust側から復元できる。
+const MAX_CHAT_LINES: usize = 50;
+/// 1件のチャット本文の上限（文字数）。共通側の検証に加えた表示側の防御。
+const MAX_CHAT_CHARS: usize = 500;
 
 /// イベント受信タスクと JNI 関数で共有する状態。
 struct Shared {
@@ -64,11 +68,15 @@ struct Shared {
     audio: VecDeque<i16>,
     /// 最新の相手画面（RGBA）。pollVideoFrame で取り出したら消える。
     video: Option<(u32, u32, Vec<u8>)>,
-    /// 最新フレームの寸法。video を取り出した後も videoWidth/Height 用に残す。
+    /// 最新フレームの寸法（video の中身と対で保持する）。
     video_dims: (u32, u32),
-    /// pollVideoFrame で取り出したフレームの寸法。videoWidth/Height は
-    /// こちらを返す（次フレーム到着で寸法だけ先に変わる不整合防止）。
-    taken_video_dims: (u32, u32),
+    /// チャットログ（最新50件、「名前: 本文」形式で整形済み）。
+    /// Kotlin側インスタンスではなくここに置くことで、Activity再生成後も
+    /// そのまま復元できる。自分が送った分もここへ入れる。
+    chat_log: VecDeque<String>,
+    /// チャットログの世代。変化したときだけ Kotlin が chatLog を読み直す。
+    /// reset でも進める（退出・切断で表示を消すため）。戻さない。
+    chat_revision: u64,
     /// 相手画面スロットの持ち主。同時に複数人が共有しても表示は
     /// 最初に共有した相手に固定し、混線させない（止めたら次の人へ）。
     screen_owner: Option<PeerId>,
@@ -101,7 +109,8 @@ impl Shared {
             audio: VecDeque::new(),
             video: None,
             video_dims: (0, 0),
-            taken_video_dims: (0, 0),
+            chat_log: VecDeque::new(),
+            chat_revision: 0,
             screen_owner: None,
             video_epoch: 0,
             video_shown: false,
@@ -128,7 +137,8 @@ impl Shared {
         self.audio.clear();
         self.video = None;
         self.video_dims = (0, 0);
-        self.taken_video_dims = (0, 0);
+        self.chat_log.clear();
+        self.chat_revision += 1;
         self.screen_owner = None;
         self.video_epoch += 1;
         self.video_shown = false;
@@ -158,8 +168,6 @@ impl Shared {
                 self.screen_owner = next;
                 self.video = None;
                 self.video_dims = (0, 0);
-                self.taken_video_dims = (0, 0);
-                self.taken_video_dims = (0, 0);
                 self.video_shown = false;
                 self.last_video_frame_at = None;
                 self.video_epoch += 1;
@@ -226,6 +234,41 @@ impl Shared {
         self.video_shown = true;
         self.last_video_frame_at = Some(now);
         true
+    }
+
+    /// チャット1件をログへ足す。空・空白だけは捨て、長すぎる本文は切る。
+    /// 改行は1件が複数行に見えて紛らわしいので空白へ寄せる。
+    fn push_chat(&mut self, display_name: &str, text: &str) {
+        let text: String = text
+            .trim()
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .take(MAX_CHAT_CHARS)
+            .collect();
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        let name = display_name.trim();
+        let name = if name.is_empty() { "テスト" } else { name };
+        self.chat_log.push_back(format!("{name}: {text}"));
+        while self.chat_log.len() > MAX_CHAT_LINES {
+            self.chat_log.pop_front();
+        }
+        self.chat_revision += 1;
+    }
+
+    /// 相手と接続が張れたら、古いエラー・再接続中の表示は役目終了。
+    /// 再接続後に「自動で再接続します…」が残り続けないようにする。
+    fn clear_note_on_connected(&mut self) {
+        if self.note.starts_with("エラー")
+            || self.note.contains("張り直し")
+            || self.note.contains("接続できません")
+            || self.note.contains("再接続")
+            || self.note.contains("切断されました")
+        {
+            self.note.clear();
+        }
     }
 
     fn status_text(&self) -> String {
@@ -458,13 +501,15 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                 if !shared.connected.contains(&peer_id) {
                     shared.connected.push(peer_id);
                 }
-                // 接続が張れたら古いエラー表示は消す。
-                if shared.note.starts_with("エラー")
-                    || shared.note.contains("張り直し")
-                    || shared.note.contains("接続できません")
-                {
-                    shared.note.clear();
-                }
+                shared.clear_note_on_connected();
+            }
+            CallEvent::Chat {
+                display_name, text, ..
+            } => {
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
+                shared.push_chat(&display_name, &text);
             }
             CallEvent::Error(message) => {
                 let Some(mut shared) = lock_shared_current(generation) else {
@@ -732,6 +777,77 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_sendScreenFrame(
     }
 }
 
+/// NativeBridge.sendChat(text) に対応。チャット（リアクション絵文字含む）を送る。
+/// 送れたら自分の分もチャットログへ入れて true。未入室・空文・送信失敗は false。
+#[no_mangle]
+pub extern "system" fn Java_app_kotoricall_NativeBridge_sendChat(
+    mut env: JNIEnv,
+    _this: JObject,
+    text: JString,
+) -> jboolean {
+    let Some(text) = read_string(&mut env, &text) else {
+        return 0;
+    };
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        return 0;
+    }
+    // 世代と自分の表示名を控えてから送る。送信中に退出・再入室したら、
+    // 自分の分を新しい部屋のログへ混ぜない。
+    let (generation, self_name) = {
+        let shared = lock_shared();
+        if !shared.joined {
+            return 0;
+        }
+        let name = if shared.self_name.is_empty() {
+            "テスト".to_string()
+        } else {
+            shared.self_name.clone()
+        };
+        (shared.generation, name)
+    };
+    let sent = match lock_call().as_ref() {
+        Some(state) => state.handle.send_chat(&text),
+        None => false,
+    };
+    if !sent {
+        return 0;
+    }
+    let mut shared = lock_shared();
+    if shared.generation == generation && shared.joined {
+        shared.push_chat(&format!("{self_name}（自分）"), &text);
+    }
+    1
+}
+
+/// NativeBridge.chatLog() に対応。チャットログ（最新50件、改行区切り）。
+#[no_mangle]
+pub extern "system" fn Java_app_kotoricall_NativeBridge_chatLog(
+    env: JNIEnv,
+    _this: JObject,
+) -> jstring {
+    let text = {
+        let shared = lock_shared();
+        shared
+            .chat_log
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    java_string(&env, &text)
+}
+
+/// NativeBridge.chatRevision() に対応。チャットログの世代。
+/// Kotlin側は変化したときだけ chatLog() を読み直す。
+#[no_mangle]
+pub extern "system" fn Java_app_kotoricall_NativeBridge_chatRevision(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jlong {
+    lock_shared().chat_revision as jlong
+}
+
 /// NativeBridge.pollAudioPcm() に対応。再生用PCMを取り出す（無ければ空配列）。
 #[no_mangle]
 pub extern "system" fn Java_app_kotoricall_NativeBridge_pollAudioPcm(
@@ -772,37 +888,34 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_statusText(
     java_string(&env, &text)
 }
 
-/// NativeBridge.pollVideoFrame() に対応。最新の相手画面RGBA（無ければ null）。
-/// 寸法は videoWidth() / videoHeight() で取得する。
+/// NativeBridge.pollVideoFrame() に対応。最新の相手画面（無ければ null）。
+/// 先頭8バイトに幅・高さ（各4バイト、ビッグエンディアン）を付け、
+/// 続けて RGBA 本体を返す。寸法を別呼び出しで読むと、フレーム取得と
+/// 寸法取得の間に共有停止・持ち主交代が割り込んで寸法だけ 0 や別寸法に
+/// なる（取得済みフレームを捨てる）ため、1回の呼び出しで原子的に渡す。
 #[no_mangle]
 pub extern "system" fn Java_app_kotoricall_NativeBridge_pollVideoFrame(
     env: JNIEnv,
     _this: JObject,
 ) -> jbyteArray {
-    let frame = {
-        let mut shared = lock_shared();
-        let frame = shared.video.take();
-        if let Some((width, height, _)) = &frame {
-            shared.taken_video_dims = (*width, *height);
-        }
-        frame
-    };
-    let Some((_width, _height, rgba)) = frame else {
+    let frame = lock_shared().video.take();
+    let Some((width, height, rgba)) = frame else {
         return std::ptr::null_mut();
     };
-    match env.byte_array_from_slice(&rgba) {
+    let packed = pack_video_frame(width, height, &rgba);
+    match env.byte_array_from_slice(&packed) {
         Ok(array) => array.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
 }
 
-/// NativeBridge.videoWidth() に対応。最新フレームの幅（無ければ0）。
-#[no_mangle]
-pub extern "system" fn Java_app_kotoricall_NativeBridge_videoWidth(
-    _env: JNIEnv,
-    _this: JObject,
-) -> jint {
-    lock_shared().taken_video_dims.0 as jint
+/// フレームへ寸法ヘッダ（幅・高さ各4バイトBE）を付ける。
+fn pack_video_frame(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let mut packed = Vec::with_capacity(8 + rgba.len());
+    packed.extend_from_slice(&width.to_be_bytes());
+    packed.extend_from_slice(&height.to_be_bytes());
+    packed.extend_from_slice(rgba);
+    packed
 }
 
 /// NativeBridge.noInputSignal() に対応。NO INPUT SIGNAL 表示の要否。
@@ -823,15 +936,6 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_videoEpoch(
     _this: JObject,
 ) -> jlong {
     lock_shared().video_epoch as jlong
-}
-
-/// NativeBridge.videoHeight() に対応。最新フレームの高さ（無ければ0）。
-#[no_mangle]
-pub extern "system" fn Java_app_kotoricall_NativeBridge_videoHeight(
-    _env: JNIEnv,
-    _this: JObject,
-) -> jint {
-    lock_shared().taken_video_dims.1 as jint
 }
 
 #[cfg(test)]
@@ -992,6 +1096,57 @@ mod tests {
         assert!(shared.no_input_signal_at(now));
         assert!(shared.accept_remote_frame(&"p1".to_string(), 2, 2, frame(), now));
         assert!(!shared.no_input_signal_at(now));
+    }
+
+    #[test]
+    fn chat_log_keeps_latest_50_and_reset_clears() {
+        let mut shared = Shared::new();
+        for i in 0..60 {
+            shared.push_chat("あお", &format!("メッセージ{i}"));
+        }
+        assert_eq!(shared.chat_log.len(), MAX_CHAT_LINES);
+        assert_eq!(shared.chat_log.front().unwrap(), "あお: メッセージ10");
+        assert_eq!(shared.chat_log.back().unwrap(), "あお: メッセージ59");
+        // 空文は入らず、改行は空白に寄る。自分の分も同じ経路で入る。
+        let revision = shared.chat_revision;
+        shared.push_chat("あお", "   ");
+        assert_eq!(shared.chat_revision, revision);
+        shared.push_chat("テスト（自分）", "やっほー\n🐦");
+        assert_eq!(
+            shared.chat_log.back().unwrap(),
+            "テスト（自分）: やっほー 🐦"
+        );
+        // 退出・切断の reset でログは消え、世代は進む（UIが消去に追従できる）。
+        let revision = shared.chat_revision;
+        shared.reset("退出しました");
+        assert!(shared.chat_log.is_empty());
+        assert!(shared.chat_revision > revision);
+    }
+
+    #[test]
+    fn connected_clears_stale_error_and_reconnecting_note() {
+        let mut shared = Shared::new();
+        for stale in [
+            "エラー: 何か",
+            "切断されました。自動で再接続します…（1回目、2秒後）",
+            "接続できませんでした",
+        ] {
+            shared.note = stale.to_string();
+            shared.clear_note_on_connected();
+            assert!(shared.note.is_empty(), "古い表示が残った: {stale}");
+        }
+        // 関係ない案内は消さない。
+        shared.note = "接続中…".to_string();
+        shared.clear_note_on_connected();
+        assert_eq!(shared.note, "接続中…");
+    }
+
+    #[test]
+    fn packed_video_frame_carries_dimensions_atomically() {
+        let packed = pack_video_frame(2, 1, &[10, 20, 30, 40, 50, 60, 70, 80]);
+        assert_eq!(&packed[0..4], &2u32.to_be_bytes());
+        assert_eq!(&packed[4..8], &1u32.to_be_bytes());
+        assert_eq!(&packed[8..], &[10, 20, 30, 40, 50, 60, 70, 80]);
     }
 
     #[test]

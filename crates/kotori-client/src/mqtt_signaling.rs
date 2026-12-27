@@ -31,8 +31,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use kotori_protocol::{
-    is_public_signaling_url, validate_display_name, ClientMessage, PeerId, PeerInfo, ServerMessage,
-    SignalPayload, MAX_PEERS_PER_ROOM,
+    is_public_signaling_url, validate_chat_text, validate_display_name, ClientMessage, PeerId,
+    PeerInfo, ServerMessage, SignalPayload, MAX_PEERS_PER_ROOM,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -201,6 +201,46 @@ struct PresencePayload {
     /// 旧クライアントの presence には無いので 0（＝先行者扱い）になる。
     #[serde(default)]
     joined_at_ms: u64,
+    /// 最後に送ったチャット（リアクション含む）。presence の retained /
+    /// heartbeat に載せて届けるので、専用トピックは要らない。
+    /// 旧クライアントは未知フィールドとして無視し、旧クライアントの
+    /// presence には無いので None になる（互換維持）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    chat: Option<ChatPayload>,
+}
+
+/// presence に載せるチャット1件分。`seq` は送信者ごとに単調増加し、
+/// 受信側は heartbeat / retained の繰り返しを seq で重複排除する。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ChatPayload {
+    seq: u64,
+    text: String,
+}
+
+/// presence のチャットをどう扱うか決める。
+/// 戻り値は（記録すべき seq, 表示すべき検証済み本文）。
+///
+/// - 初回 presence の chat は入室前からの残り（retained）なので
+///   基準 seq として記録するだけで表示しない。
+/// - seq が増えた時だけ新しい発言として表示する（heartbeat の
+///   繰り返し・QoS1 再送・seq の巻き戻りは表示しない）。
+/// - 本文が不正でも seq は進める（同じ不正メッセージを繰り返し
+///   処理しないため）。
+fn chat_emission(
+    first_presence: bool,
+    last_seq: u64,
+    chat: Option<&ChatPayload>,
+) -> (u64, Option<String>) {
+    let Some(chat) = chat else {
+        return (last_seq, None);
+    };
+    if first_presence {
+        return (chat.seq, None);
+    }
+    if chat.seq <= last_seq {
+        return (last_seq, None);
+    }
+    (chat.seq, validate_chat_text(&chat.text))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -520,6 +560,8 @@ struct PeerEntry {
     info: PeerInfo,
     last_seen: Instant,
     joined_at_ms: u64,
+    /// そのピアのチャットで最後に見た seq（重複排除の基準）。
+    last_chat_seq: u64,
 }
 
 async fn run_mqtt(
@@ -555,6 +597,9 @@ async fn run_mqtt(
         sharing: false,
     };
     let mut my_joined_at_ms: u64 = 0;
+    // 自分の最後のチャット。presence のたびに載せ直す（retained でも
+    // 後入り者は基準 seq として記録するだけなので再表示されない）。
+    let mut my_chat: Option<ChatPayload> = None;
     let mut peers: HashMap<PeerId, PeerEntry> = HashMap::new();
     let mut pending_signals: Vec<(PeerId, SignalPayload, Instant)> = Vec::new();
     let mut seen_packets = SeenPackets::default();
@@ -585,6 +630,7 @@ async fn run_mqtt(
                 peer: me.clone(),
                 ts: now_secs(),
                 joined_at_ms: my_joined_at_ms,
+                chat: my_chat.clone(),
             })
             .unwrap_or_default();
             publish!(&presence_topic, &payload, true)
@@ -819,13 +865,35 @@ async fn run_mqtt(
                                 }
                                 // claim 時刻は初回を固定する（後から早めて
                                 // 他人を後着扱いにできないように）。
-                                let known = peers.get(&peer_id).map(|e| (e.info.clone(), e.joined_at_ms));
-                                let joined_at_ms = known.as_ref().map(|(_, j)| *j).unwrap_or(claimed_at);
+                                let known = peers.get(&peer_id).map(|e| {
+                                    (e.info.clone(), e.joined_at_ms, e.last_chat_seq)
+                                });
+                                let joined_at_ms =
+                                    known.as_ref().map(|(_, j, _)| *j).unwrap_or(claimed_at);
+                                // チャットは seq の増加時だけ発行する。初回
+                                // presence の古い chat は基準記録のみ。
+                                // 入室確定前（claim 再確認中）に増えた分も
+                                // 新しい発言なので落とさず発行する。
+                                let (last_chat_seq, chat_text) = chat_emission(
+                                    known.is_none(),
+                                    known.as_ref().map(|(_, _, seq)| *seq).unwrap_or(0),
+                                    presence.chat.as_ref(),
+                                );
                                 peers.insert(peer_id.clone(), PeerEntry {
                                     info: peer.clone(),
                                     last_seen: Instant::now(),
                                     joined_at_ms,
+                                    last_chat_seq,
                                 });
+                                if let Some(text) = chat_text {
+                                    if !emit(&in_tx, ServerMessage::Chat {
+                                        peer_id: peer.peer_id.clone(),
+                                        display_name: peer.display_name.clone(),
+                                        text,
+                                    }) {
+                                        break 'run;
+                                    }
+                                }
                                 if joined {
                                     match known {
                                         None => {
@@ -844,7 +912,7 @@ async fn run_mqtt(
                                             }
                                             pending_signals = rest;
                                         }
-                                        Some((old, _))
+                                        Some((old, _, _))
                                             if (old.muted != peer.muted
                                                 || old.sharing != peer.sharing)
                                                 && !emit(&in_tx, ServerMessage::PeerState {
@@ -908,6 +976,19 @@ async fn run_mqtt(
                         me.sharing = sharing;
                         if claimed && !publish_presence!() { break; }
                     }
+                    ClientMessage::Chat { text } => {
+                        // 検証して seq を進め、presence を即 publish する。
+                        // claim 前（再接続の入室途中）なら publish せず、
+                        // claim 時の presence に載せて届ける。
+                        if let Some(text) = validate_chat_text(&text) {
+                            let seq = my_chat
+                                .as_ref()
+                                .map(|chat| chat.seq.wrapping_add(1))
+                                .unwrap_or(1);
+                            my_chat = Some(ChatPayload { seq, text });
+                            if claimed && !publish_presence!() { break; }
+                        }
+                    }
                     ClientMessage::Leave => {
                         // retained presence を消して退出を伝える。
                         if claimed {
@@ -960,6 +1041,7 @@ mod tests {
             },
             ts: 1_000,
             joined_at_ms: 1_000_000,
+            chat: None,
         }
     }
 
@@ -1023,6 +1105,74 @@ mod tests {
         // 表示名が不正なら弾く。
         let bad_name = presence("p-1", "   ");
         assert!(validate_presence("p-1", &bad_name, false, 1_000, 1_000_000).is_none());
+    }
+
+    #[test]
+    fn presence_chat_is_backward_compatible() {
+        // 旧クライアントの presence（chat 無し）が読める。
+        let old = br#"{"peer":{"peer_id":"p-1","display_name":"ao","muted":false,"sharing":false},"ts":1000,"joined_at_ms":1000000}"#;
+        let parsed: PresencePayload = serde_json::from_slice(old).unwrap();
+        assert_eq!(parsed.chat, None);
+        // chat が無い時は JSON にも出ない（旧クライアントへ余計な物を送らない）。
+        let json = serde_json::to_string(&presence("p-1", "あお")).unwrap();
+        assert!(!json.contains("chat"), "{json}");
+        // chat 付き presence は往復でき、chat を知らない旧形式の
+        // 構造体でも未知フィールドとして無視して読める。
+        let mut with_chat = presence("p-1", "あお");
+        with_chat.chat = Some(ChatPayload {
+            seq: 3,
+            text: "👍".into(),
+        });
+        let json = serde_json::to_string(&with_chat).unwrap();
+        assert!(json.contains(r#""chat":{"seq":3,"text":"👍"}"#), "{json}");
+        let parsed: PresencePayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.chat, with_chat.chat);
+        #[derive(Deserialize)]
+        struct OldPresence {
+            peer: PeerInfo,
+            ts: u64,
+            #[serde(default)]
+            joined_at_ms: u64,
+        }
+        let old_view: OldPresence = serde_json::from_str(&json).unwrap();
+        assert_eq!(old_view.peer.peer_id, "p-1");
+        assert_eq!(old_view.ts, 1_000);
+        assert_eq!(old_view.joined_at_ms, 1_000_000);
+    }
+
+    #[test]
+    fn chat_emission_dedups_by_seq() {
+        let chat = |seq: u64, text: &str| ChatPayload {
+            seq,
+            text: text.into(),
+        };
+        // 初回 presence の古い chat は基準記録のみで表示しない。
+        assert_eq!(chat_emission(true, 0, Some(&chat(5, "古い"))), (5, None));
+        // 初回に chat が無ければ基準は 0。最初の発言 seq=1 は表示する。
+        assert_eq!(chat_emission(true, 0, None), (0, None));
+        assert_eq!(
+            chat_emission(false, 0, Some(&chat(1, "やあ"))),
+            (1, Some("やあ".to_string()))
+        );
+        // heartbeat の繰り返し・巻き戻りは表示しない。
+        assert_eq!(chat_emission(false, 5, Some(&chat(5, "古い"))), (5, None));
+        assert_eq!(
+            chat_emission(false, 5, Some(&chat(3, "巻き戻り"))),
+            (5, None)
+        );
+        // seq が増えたら表示し、本文は検証される。
+        assert_eq!(
+            chat_emission(false, 5, Some(&chat(6, "  🐦 "))),
+            (6, Some("🐦".to_string()))
+        );
+        // 不正な本文は表示しないが seq は進む（再処理しない）。
+        assert_eq!(chat_emission(false, 6, Some(&chat(7, "   "))), (7, None));
+        assert_eq!(
+            chat_emission(false, 7, Some(&chat(8, &"あ".repeat(201)))),
+            (8, None)
+        );
+        // chat が無い presence では基準は変わらない。
+        assert_eq!(chat_emission(false, 8, None), (8, None));
     }
 
     #[test]

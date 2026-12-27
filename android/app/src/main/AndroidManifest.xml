@@ -26,12 +26,15 @@
         android:extractNativeLibs="true">
 
         <!-- 回転や文字サイズ・テーマ変更等でActivityが作り直されて
-             通話が切れないようにする。通知タップでも既存画面へ戻る。 -->
+             通話が切れないようにする。通知タップでも既存画面へ戻る。
+             ただし「アクティビティを保持しない」やシステム破棄では
+             再生成されるため、通話状態は companion / CallService /
+             Rust 側に保持し、MainActivity が引き取る。 -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:configChanges="orientation|screenSize|keyboardHidden|fontScale|locale|uiMode|screenLayout|smallestScreenSize|density">
+            android:configChanges="orientation|screenSize|keyboardHidden|keyboard|navigation|touchscreen|fontScale|locale|layoutDirection|uiMode|colorMode|screenLayout|smallestScreenSize|density">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

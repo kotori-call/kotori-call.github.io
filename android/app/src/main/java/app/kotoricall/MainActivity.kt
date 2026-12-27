@@ -37,6 +37,7 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.view.Gravity
+import android.view.inputmethod.EditorInfo
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.Button
@@ -81,6 +82,14 @@ class MainActivity : Activity() {
     private lateinit var noSignalView: TextView
     /** 入室・退出の通知（直近1件）。トーストと合わせて出す。 */
     private lateinit var noticeLabel: TextView
+    /** チャットログ（最新50件）。実体は Rust 側にあり、再生成後も復元される。 */
+    private lateinit var chatLogView: TextView
+    private lateinit var chatScrollView: ScrollView
+    private lateinit var chatInput: EditText
+    private lateinit var chatSendButton: Button
+    private val reactionButtons = mutableListOf<Button>()
+    /** 前回表示したチャットログの世代。-1 は未表示（初回tickで読み込む）。 */
+    private var lastChatRevision: Long = -1L
     private lateinit var volumeLabel: TextView
     private lateinit var volumeSeekBar: SeekBar
     private lateinit var fullscreenButton: Button
@@ -96,9 +105,14 @@ class MainActivity : Activity() {
      * 前回確認した相手の表示名一覧（同名が複数いても数で比べる）。
      * null は「基準未取得」で、入室直後の既存参加者を入室通知にしない。
      */
-    private var knownPeers: List<String>? = null
-    /** 全体音量 0.0〜1.0。再生スレッドが AudioTrack へ反映する。 */
-    @Volatile private var playbackVolume = 1f
+    private var knownPeers: List<String>?
+        get() = stateKnownPeers
+        set(v) { stateKnownPeers = v }
+    /** 全体音量 0.0〜1.0。再生スレッドが AudioTrack へ反映する。
+     *  companion に置き、再生成前後の再生スレッドとスライダーで共有する。 */
+    private var playbackVolume: Float
+        get() = statePlaybackVolume
+        set(v) { statePlaybackVolume = v }
     /** 相手画面のズーム状態。View変換（scale/translation）だけで表現し、
      *  ビットマップ更新（setImageBitmap/invalidate）には一切触れない。 */
     private var remoteScale = 1f
@@ -114,10 +128,17 @@ class MainActivity : Activity() {
     private var joinCancelRequested: Boolean
         get() = stateJoinCancelRequested
         set(v) { stateJoinCancelRequested = v }
-    /** 部屋作成失敗時に戻す前の招待情報（失敗で前の招待を消さない）。 */
-    private var pendingRestoreServer: String? = null
-    private var pendingRestoreCode: String? = null
-    private var pendingRestoreLabel: String? = null
+    /** 部屋作成失敗時に戻す前の招待情報（失敗で前の招待を消さない）。
+     *  入室完了が再生成前のインスタンスへ届いても失わないよう companion。 */
+    private var pendingRestoreServer: String?
+        get() = statePendingRestoreServer
+        set(v) { statePendingRestoreServer = v }
+    private var pendingRestoreCode: String?
+        get() = statePendingRestoreCode
+        set(v) { statePendingRestoreCode = v }
+    private var pendingRestoreLabel: String?
+        get() = statePendingRestoreLabel
+        set(v) { statePendingRestoreLabel = v }
     private lateinit var tailscaleLabel: TextView
     private lateinit var tailscaleButton: Button
     /** 権限エラー等のローカル案内。statusは定期更新で上書きされるので分ける。 */
@@ -138,10 +159,16 @@ class MainActivity : Activity() {
     private var leaving: Boolean
         get() = stateLeaving
         set(v) { stateLeaving = v }
-    /** マイク権限待ちの「部屋を作る」か（許可後に生成コードで入室する）。 */
-    private var pendingCreate = false
+    /** マイク権限待ちの「部屋を作る」か（許可後に生成コードで入室する）。
+     *  権限ダイアログ中に再生成されても結果を新しいインスタンスで
+     *  受けられるよう companion に置く。 */
+    private var pendingCreate: Boolean
+        get() = statePendingCreate
+        set(v) { statePendingCreate = v }
     /** 通知権限は1回の起動で1度だけ聞く（拒否後に毎回聞き直さない）。 */
-    private var notificationPermissionAsked = false
+    private var notificationPermissionAsked: Boolean
+        get() = stateNotificationPermissionAsked
+        set(v) { stateNotificationPermissionAsked = v }
     private var muted: Boolean
         get() = stateMuted
         set(v) { stateMuted = v }
@@ -150,18 +177,28 @@ class MainActivity : Activity() {
      * 通話開始時はイヤホンが繋がっていればそちら、無ければスピーカー。
      * 通話中の接続/切断にも追従する（audioDeviceCallback）。
      */
-    @Volatile private var speakerOn = true
+    private var speakerOn: Boolean
+        get() = stateSpeakerOn
+        set(v) { stateSpeakerOn = v }
     /** 音声スレッドが動いている間だけ経路切替を適用する。 */
     private var audioActive: Boolean
         get() = stateAudioActive
         set(v) { stateAudioActive = v }
     /** Bluetooth許可待ちで保留中の経路切替（許可後に適用する）。 */
-    private var pendingBluetoothRoute = false
+    private var pendingBluetoothRoute: Boolean
+        get() = statePendingBluetoothRoute
+        set(v) { statePendingBluetoothRoute = v }
     /** SCOが一度接続できたか（接続前のDISCONNECTED通知で誤って戻さない）。 */
-    @Volatile private var scoWasConnected = false
+    private var scoWasConnected: Boolean
+        get() = stateScoWasConnected
+        set(v) { stateScoWasConnected = v }
     /** 表示用キャッシュ（定期UI更新でデバイス列挙を繰り返さない）。 */
-    @Volatile private var cachedHasBluetooth = false
-    @Volatile private var cachedHasWired = false
+    private var cachedHasBluetooth: Boolean
+        get() = stateCachedHasBluetooth
+        set(v) { stateCachedHasBluetooth = v }
+    private var cachedHasWired: Boolean
+        get() = stateCachedHasWired
+        set(v) { stateCachedHasWired = v }
     /**
      * 音声スレッドの世代番号。開始のたびに新しい世代を発行し、停止で
      * 世代を進めて古いスレッドを無効化する。退出→すぐ再入室しても
@@ -171,12 +208,20 @@ class MainActivity : Activity() {
     private val audioGeneration: AtomicInteger get() = stateAudioGeneration
     private var micThread: Thread? = null
     private var playbackThread: Thread? = null
-    /** 画面共有の同意画面を表示中（連打で同意画面を重ねない）。 */
-    private var shareConsentPending = false
+    /** 画面共有の同意画面を表示中（連打で同意画面を重ねない）。
+     *  同意画面・開始・停止の途中で再生成されても見張りを失わないよう
+     *  companion に置く（失うと「共有を開始中…」のまま固まる）。 */
+    private var shareConsentPending: Boolean
+        get() = stateShareConsentPending
+        set(v) { stateShareConsentPending = v }
     /** 共有停止を要求済みで、サービス側の停止完了を待っている。 */
-    private var shareStopPending = false
+    private var shareStopPending: Boolean
+        get() = stateShareStopPending
+        set(v) { stateShareStopPending = v }
     /** 共有開始の見張り期限（uptimeMillis）。過ぎても始まらなければ失敗扱い。 */
-    private var shareStartDeadlineMs = 0L
+    private var shareStartDeadlineMs: Long
+        get() = stateShareStartDeadlineMs
+        set(v) { stateShareStartDeadlineMs = v }
     private var remoteBitmap: Bitmap? = null
 
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -201,6 +246,8 @@ class MainActivity : Activity() {
             if (!audioActive) return
             if (removedDevices.any { isHeadsetType(it.type) } && !hasHeadsetDevice()) {
                 speakerOn = true
+                // イヤホンが外れたら Bluetooth 系の古い警告は役目終了。
+                clearLocalMessage(MSG_BLUETOOTH)
                 applyAudioRoute()
                 toast("スピーカーに切り替えました")
                 updateButtons()
@@ -221,7 +268,7 @@ class MainActivity : Activity() {
             ) ?: return
             if (state == AudioManager.SCO_AUDIO_STATE_CONNECTED) {
                 scoWasConnected = true
-                clearLocalMessageIf("Bluetooth")
+                clearLocalMessage(MSG_BLUETOOTH)
             }
             if ((state == AudioManager.SCO_AUDIO_STATE_ERROR ||
                     (state == AudioManager.SCO_AUDIO_STATE_DISCONNECTED &&
@@ -233,8 +280,10 @@ class MainActivity : Activity() {
                 // 一度スピーカーへ逃がし、ボタンで再試行できるようにする。
                 speakerOn = true
                 applyAudioRoute()
-                localMessage.text =
+                showLocalMessage(
+                    MSG_BLUETOOTH,
                     "⚠ Bluetoothイヤホンに接続できませんでした。スピーカーで再生します"
+                )
                 updateButtons()
             } else {
                 updateButtons()
@@ -272,7 +321,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.3"
+            text = "🐦 Kotori Call v1.0.0-beta.4"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -286,7 +335,10 @@ class MainActivity : Activity() {
             textSize = 13f
             setTextColor(Color.rgb(166, 124, 82))
         })
+        // 入力欄には固定IDを付ける。IDが無いと再生成時に入力内容が
+        // フレームワークの状態保存から復元されず、招待コード等が消えてしまう。
         serverInput = EditText(this).apply {
+            id = ID_SERVER_INPUT
             // 既定はログイン不要モード（公開ブローカー）。友達は招待文を貼るだけ。
             setText(PUBLIC_SIGNALING_URL)
             hint = "サーバーURL（既定はログイン不要モード）"
@@ -294,10 +346,12 @@ class MainActivity : Activity() {
             setSingleLine(true)
         }
         roomInput = EditText(this).apply {
+            id = ID_ROOM_INPUT
             hint = "ルームコード"
             setSingleLine(true)
         }
         nameInput = EditText(this).apply {
+            id = ID_NAME_INPUT
             hint = "テスト"
             setSingleLine(true)
         }
@@ -368,14 +422,18 @@ class MainActivity : Activity() {
         root.addView(shareButton)
         // 全体音量（相手の声ぜんぶ）。AudioTrack.setVolume の範囲 0〜100%。
         // 端末の音量ボタンとは別に、アプリ内だけで効く。次回起動でも保持する。
-        playbackVolume = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            .getFloat(PREF_VOLUME, 1f).coerceIn(0f, 1f)
+        if (!stateVolumeLoaded) {
+            stateVolumeLoaded = true
+            playbackVolume = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getFloat(PREF_VOLUME, 1f).coerceIn(0f, 1f)
+        }
         volumeLabel = TextView(this).apply {
             text = volumeLabelText()
             textSize = 14f
             setTextColor(ink)
         }
         volumeSeekBar = SeekBar(this).apply {
+            id = ID_VOLUME_SEEK_BAR
             max = 100
             progress = (playbackVolume * 100).toInt()
             contentDescription = "全体音量"
@@ -418,12 +476,90 @@ class MainActivity : Activity() {
             setTextColor(Color.rgb(166, 124, 82))
         }
         root.addView(localMessage)
+        // 再生成前に出ていた案内（権限エラー等）を companion から戻す。
+        renderLocalMessage()
         noticeLabel = TextView(this).apply {
             textSize = 14f
             setTextColor(leaf)
-            visibility = View.GONE
+            text = stateNoticeText
+            visibility = if (stateNoticeText.isEmpty()) View.GONE else View.VISIBLE
         }
         root.addView(noticeLabel)
+
+        // チャット（最新50件）＋入力＋リアクション。ログ実体は Rust 側で、
+        // refreshUi が chatRevision の変化を見てここへ反映する。
+        root.addView(TextView(this).apply {
+            text = "💬 チャット"
+            textSize = 15f
+            setTextColor(ink)
+        })
+        chatLogView = TextView(this).apply {
+            text = "💬 チャットはまだないよ"
+            textSize = 14f
+            setTextColor(ink)
+            setTextIsSelectable(true)
+        }
+        chatScrollView = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                (160f * resources.displayMetrics.density).toInt()
+            )
+            addView(
+                chatLogView,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+        root.addView(chatScrollView)
+        chatInput = EditText(this).apply {
+            id = ID_CHAT_INPUT
+            hint = "チャットを送る"
+            setSingleLine(true)
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND) {
+                    onSendChatClicked()
+                    true
+                } else {
+                    false
+                }
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+        }
+        chatSendButton = Button(this).apply {
+            text = "送信"
+            setOnClickListener { onSendChatClicked() }
+        }
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(chatInput)
+            addView(chatSendButton)
+        })
+        val reactionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        for (reaction in listOf("👍", "❤️", "😂", "🐦")) {
+            val button = Button(this).apply {
+                text = reaction
+                textSize = 18f
+                contentDescription = "リアクション $reaction"
+                setOnClickListener { sendChatText(reaction) }
+                layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    1f
+                )
+            }
+            reactionButtons.add(button)
+            reactionRow.addView(button)
+        }
+        root.addView(reactionRow)
 
         // 予備方式（Tailscale）は普段の導線から外し、折りたたんで小さく置く。
         // 既定はログイン不要モードで「部屋を作る」一択。
@@ -517,19 +653,35 @@ class MainActivity : Activity() {
             scoReceiver,
             IntentFilter(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED)
         )
+        // 再生成で戻ってきた場合、最初の定期更新を待たずに通話中UIと
+        // 音声スレッドを引き取る（ミュート／退出／共有停止をすぐ押せる）。
+        restoreOngoingCall()
         updateButtons()
     }
 
     override fun onResume() {
         super.onResume()
-        // 設定でマイクを許可して戻ったら古い警告を消す。
-        if (::localMessage.isInitialized &&
-            checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+        // 設定で許可して戻ったら古い警告を消す（マイク／Bluetooth）。
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED &&
-            localMessage.text.contains("マイクの許可")
+            stateLocalMessageCategory == MSG_MIC &&
+            stateLocalMessageText.contains("許可")
         ) {
-            localMessage.text = ""
-            localMessage.setOnClickListener(null)
+            // 許可不足の警告だけ消す（マイク初期化失敗は許可と無関係）。
+            clearLocalMessage(MSG_MIC)
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+            checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            // 許可が下りていれば「許可がないためスピーカー」は古い表示。
+            // ただし SCO 接続失敗の警告は許可と無関係なので、
+            // 許可不足の文面のときだけ消す。
+            if (stateLocalMessageCategory == MSG_BLUETOOTH &&
+                stateLocalMessageText.contains("許可がない")
+            ) {
+                clearLocalMessage(MSG_BLUETOOTH)
+            }
         }
         // Playストア／Tailscaleから戻ってきた時に接続状態へ追従する
         if (::tailscaleLabel.isInitialized && ::tailscaleButton.isInitialized) {
@@ -783,8 +935,7 @@ class MainActivity : Activity() {
         joinedNames.forEach { messages.add("${it}さんが入室しました") }
         leftNames.forEach { messages.add("${it}さんが退出しました") }
         val text = messages.joinToString("、")
-        noticeLabel.text = "🔔 $text"
-        noticeLabel.visibility = View.VISIBLE
+        setNotice("🔔 $text")
         toast(text)
     }
 
@@ -907,26 +1058,48 @@ class MainActivity : Activity() {
 
     // ---- UI更新 ----
 
+    /**
+     * Activity再生成後の引き取り。configChanges で回転等は防げるが、
+     * 「アクティビティを保持しない」やシステムによる破棄では再生成される。
+     * その場合も通話・マイク・共有はプロセス側（Rust / CallService /
+     * companion）に生きているので、新インスタンスが入力欄・ボタン・
+     * 音声スレッドを張り替えてミュート／退出／共有停止を戻す。
+     * onCreate と定期更新の両方から呼ぶ（冪等）。
+     */
+    private fun restoreOngoingCall() {
+        if (!nativeOk || leaving || joining) return
+        if (!NativeBridge.isJoined()) {
+            // 破棄中に切断されていたら、古い音声スレッド（マイク含む）を
+            // 止める。UI表示の後片付けは refreshUi の切断処理が行う。
+            if (joined && audioOwner?.get() !== this) {
+                stopAudioThreads()
+            }
+            return
+        }
+        if (audioOwner?.get() === this && joined) return
+        joined = true
+        if (savedServer.isNotEmpty()) serverInput.setText(savedServer)
+        if (savedRoom.isNotEmpty()) {
+            roomInput.setText(savedRoom)
+            roomCodeLabel.text = savedRoom
+        }
+        if (savedName.isNotEmpty()) nameInput.setText(savedName)
+        // knownPeers は companion 保持なので基準はそのまま使う
+        // （再生成を挟んだ入退室も通知できる）。
+        lastVideoEpoch = NativeBridge.videoEpoch()
+        NativeBridge.setMuted(muted)
+        // 出力先の手動選択（speakerOn）も companion 保持なので、
+        // 引き取りでは初期化せず現在の選択のまま張り替える。
+        startAudioThreads(resetRoute = false)
+    }
+
     private fun refreshUi() {
         if (!nativeOk) return
-        // Activity再生成後の引き取り: Rust側は入室中なのにこの
-        // インスタンスが音声を持っていなければ、入力欄と音声
-        // スレッドを張り替えてミュート／退出／共有停止を戻す。
-        if (NativeBridge.isJoined() && audioOwner?.get() !== this && !leaving) {
-            joined = true
-            if (savedServer.isNotEmpty()) serverInput.setText(savedServer)
-            if (savedRoom.isNotEmpty()) {
-                roomInput.setText(savedRoom)
-                roomCodeLabel.text = savedRoom
-            }
-            if (savedName.isNotEmpty()) nameInput.setText(savedName)
-            knownPeers = null
-            lastVideoEpoch = NativeBridge.videoEpoch()
-            NativeBridge.setMuted(muted)
-            startAudioThreads()
-        }
-        // 前面サービスが実際に立ったら開始失敗警告は役目終了。
-        if (CallService.isInCall) clearLocalMessageIf("前面サービス")
+        restoreOngoingCall()
+        // 前面サービスが立ったら開始失敗警告は役目終了。カテゴリで判定する
+        // ので、「画面共有を開始できません（前面サービス…）」のような
+        // 共有側の失敗表示を巻き添えで消さない。
+        if (CallService.isInCall) clearLocalMessage(MSG_FOREGROUND)
         // サーバー側で切断されたら、入室中表示・ボタン・マイクを未接続へ戻す。
         // 戻さないと「退出」を押すまで再入室できないまま固まる。
         if (joined && !joining && !leaving && !NativeBridge.isJoined()) {
@@ -935,6 +1108,7 @@ class MainActivity : Activity() {
             stopAudioThreads()
             CallService.stopCall(this)
             shareStopPending = false
+            shareStartDeadlineMs = 0L
             roomCodeLabel.text = ""
             remoteView.setImageBitmap(null)
             remoteBitmap = null
@@ -942,13 +1116,16 @@ class MainActivity : Activity() {
             lastVideoEpoch = -1L
             resetRemoteZoom()
             knownPeers = null
-            noticeLabel.visibility = View.GONE
+            setNotice("")
+            // 通話が終わったら Bluetooth・共有・前面サービス等の警告は
+            // すべて古い表示になるので消す（切断理由は status 側に出る）。
+            clearLocalMessage()
             exitFullscreen()
             toast("切断されました")
         }
         // 前面サービス／画面共有の開始失敗はサービス側からここで拾って表示する。
         CallService.consumeError()?.let { message ->
-            localMessage.text = message
+            showLocalMessage(localMessageCategoryOf(message), message)
             toast("うまくいきませんでした")
         }
         // 共有停止が完了したら連打防止を解除する。
@@ -956,21 +1133,23 @@ class MainActivity : Activity() {
             shareStopPending = false
         }
         // 共有開始が長時間返らなければ失敗として表示し、ボタンを戻す。
+        // 見張り期限は companion 保持なので、開始中に再生成されても効く。
         if (CallService.isShareStarting && !CallService.isSharing &&
             shareStartDeadlineMs > 0L &&
             SystemClock.uptimeMillis() > shareStartDeadlineMs
         ) {
             shareStartDeadlineMs = 0L
             CallService.resetShareStarting()
-            localMessage.text = "⚠ 画面共有を開始できませんでした。もう一度「画面を共有」を押してね"
+            showLocalMessage(
+                MSG_SHARE,
+                "⚠ 画面共有を開始できませんでした。もう一度「画面を共有」を押してね"
+            )
             toast("画面共有を開始できませんでした")
         }
         if (CallService.isSharing) {
             shareStartDeadlineMs = 0L
             // 共有が始まったら前回の共有失敗表示は消す。
-            if (localMessage.text.contains("画面共有")) {
-                localMessage.text = ""
-            }
+            clearLocalMessage(MSG_SHARE)
         }
         // ルームコード入力で招待コピーの有効/無効が追従するよう毎回更新する
         updateButtons()
@@ -982,6 +1161,14 @@ class MainActivity : Activity() {
             status.text = statusText + "\n" + connectionSummary(peers)
         } else {
             status.text = statusText
+        }
+        refreshChatLog()
+        // 再生成前のインスタンスが更新した案内・通知もここで同期する。
+        renderLocalMessage()
+        if (::noticeLabel.isInitialized &&
+            noticeLabel.text.toString() != stateNoticeText
+        ) {
+            setNotice(stateNoticeText)
         }
 
         // 画面スロットの持ち主が変わったら古い画面（残像）を消す。
@@ -997,9 +1184,16 @@ class MainActivity : Activity() {
         noSignalView.visibility =
             if (joined && NativeBridge.noInputSignal()) View.VISIBLE else View.GONE
         val frame = NativeBridge.pollVideoFrame() ?: return
-        val width = NativeBridge.videoWidth()
-        val height = NativeBridge.videoHeight()
-        if (width <= 0 || height <= 0 || frame.size < width * height * 4) return
+        // 先頭8バイトが幅・高さ（各4バイトBE）。寸法と本体を1回で
+        // 受け取るので、共有停止・持ち主交代と競合して寸法だけずれない。
+        if (frame.size < 8) return
+        val width = ByteBuffer.wrap(frame, 0, 4).int
+        val height = ByteBuffer.wrap(frame, 4, 4).int
+        if (width <= 0 || height <= 0 ||
+            frame.size - 8 < width.toLong() * height * 4
+        ) {
+            return
+        }
         var bitmap = remoteBitmap
         if (bitmap == null || bitmap.width != width || bitmap.height != height) {
             bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -1010,9 +1204,51 @@ class MainActivity : Activity() {
             applyRemoteZoom()
         }
         // ARGB_8888 のメモリ配置は R,G,B,A なので RGBA をそのまま流し込める
-        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frame))
+        bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(frame, 8, frame.size - 8))
         remoteView.invalidate()
         noSignalView.visibility = View.GONE
+    }
+
+    /** チャットログを Rust 側の世代変化に追従させる（再生成直後も読み込む）。 */
+    private fun refreshChatLog() {
+        if (!::chatLogView.isInitialized) return
+        val revision = NativeBridge.chatRevision()
+        if (revision == lastChatRevision) return
+        lastChatRevision = revision
+        val log = NativeBridge.chatLog().orEmpty()
+        chatLogView.text = if (log.isEmpty()) "💬 チャットはまだないよ" else log
+        // 最新行が見えるよう末尾へスクロールする。
+        chatScrollView.post { chatScrollView.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    /** 入力欄のチャットを送る。送れたら入力欄を空にし、失敗したら残す。 */
+    private fun onSendChatClicked() {
+        if (!::chatInput.isInitialized) return
+        val text = chatInput.text.toString().trim()
+        if (text.isEmpty()) return
+        if (sendChatText(text)) {
+            chatInput.setText("")
+        }
+    }
+
+    /**
+     * チャット／リアクションを送る。自分の分は Rust 側でログへ入り、
+     * refreshChatLog が表示へ反映する。送れたら true。
+     */
+    private fun sendChatText(text: String): Boolean {
+        if (!nativeOk || !joined || leaving) {
+            toast("入室してから送ってね")
+            return false
+        }
+        val sent = try {
+            NativeBridge.sendChat(text)
+        } catch (e: Throwable) {
+            false
+        }
+        if (!sent) {
+            toast("チャットを送れませんでした")
+        }
+        return sent
     }
 
     private fun updateButtons() {
@@ -1055,15 +1291,89 @@ class MainActivity : Activity() {
         roomInput.isEnabled = inputsEnabled
         nameInput.isEnabled = inputsEnabled
         pasteInviteButton.isEnabled = inputsEnabled
+        // チャットとリアクションは入室中のみ送れる。
+        val chatEnabled = nativeOk && joined && !leaving
+        if (::chatInput.isInitialized) chatInput.isEnabled = chatEnabled
+        if (::chatSendButton.isInitialized) chatSendButton.isEnabled = chatEnabled
+        for (button in reactionButtons) {
+            button.isEnabled = chatEnabled
+        }
     }
 
-    /** 復旧済みの古い警告だけ消す（クリックリスナ残留も一緒に外す）。 */
-    private fun clearLocalMessageIf(vararg keys: String) {
-        if (::localMessage.isInitialized &&
-            keys.any { localMessage.text.contains(it) }
-        ) {
-            localMessage.text = ""
+    // ---- ローカル案内（localMessage）のカテゴリ管理 ----
+    //
+    // 以前は文面の部分一致で「復旧したら消す」を判定していたため、
+    // 「画面共有を開始できません（前面サービス…）」が前面サービス復旧で
+    // 消えたり、Bluetooth 警告が接続し直しても残ったりした。
+    // カテゴリを持たせ、復旧したカテゴリの表示だけを消す。
+    // 実体は companion に置き、再生成後も表示とカテゴリを引き継ぐ。
+
+    /** 案内を表示する。opensSettings はタップでアプリ設定を開く案内用。 */
+    private fun showLocalMessage(
+        category: String,
+        text: String,
+        opensSettings: Boolean = false
+    ) {
+        stateLocalMessageCategory = category
+        stateLocalMessageText = text
+        stateLocalMessageOpensSettings = opensSettings
+        renderLocalMessage()
+    }
+
+    /** 指定カテゴリの表示だけ消す。category 省略時は無条件に消す。 */
+    private fun clearLocalMessage(category: String? = null) {
+        if (category != null && stateLocalMessageCategory != category) return
+        stateLocalMessageCategory = ""
+        stateLocalMessageText = ""
+        stateLocalMessageOpensSettings = false
+        renderLocalMessage()
+    }
+
+    /** 指定カテゴリ以外を消す（入室成功時に前面サービス警告だけ残す等）。 */
+    private fun clearLocalMessageExcept(category: String) {
+        if (stateLocalMessageCategory != category) {
+            clearLocalMessage()
+        }
+    }
+
+    /** companion の案内をこのインスタンスの表示へ反映する。 */
+    private fun renderLocalMessage() {
+        if (!::localMessage.isInitialized) return
+        if (localMessage.text.toString() != stateLocalMessageText) {
+            localMessage.text = stateLocalMessageText
+        }
+        if (stateLocalMessageOpensSettings && stateLocalMessageText.isNotEmpty()) {
+            localMessage.setOnClickListener {
+                try {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                } catch (e: Exception) {
+                    toast("設定を開けませんでした。設定 > アプリ > Kotori Call > 権限 > マイク を許可してね")
+                }
+            }
+        } else {
             localMessage.setOnClickListener(null)
+        }
+    }
+
+    /** CallService からの失敗文面をカテゴリへ振り分ける（共有を優先）。 */
+    private fun localMessageCategoryOf(message: String): String = when {
+        message.contains("画面共有") -> MSG_SHARE
+        message.contains("前面サービス") -> MSG_FOREGROUND
+        message.contains("Bluetooth") -> MSG_BLUETOOTH
+        else -> MSG_GENERIC
+    }
+
+    /** 入退室通知を表示する（companion 保持で再生成後も残す）。空で消す。 */
+    private fun setNotice(text: String) {
+        stateNoticeText = text
+        if (::noticeLabel.isInitialized) {
+            noticeLabel.text = text
+            noticeLabel.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
         }
     }
 
@@ -1109,7 +1419,10 @@ class MainActivity : Activity() {
     private fun validatedDisplayName(): String? {
         val name = nameInput.text.toString().trim().ifEmpty { "テスト" }
         if (name.codePointCount(0, name.length) > 32) {
-            localMessage.text = "⚠ 表示名は1〜32文字で入れてね（空欄なら「テスト」になるよ）"
+            showLocalMessage(
+                MSG_NAME,
+                "⚠ 表示名は1〜32文字で入れてね（空欄なら「テスト」になるよ）"
+            )
             toast("表示名が長すぎます")
             return null
         }
@@ -1136,7 +1449,7 @@ class MainActivity : Activity() {
         serverInput.setText(PUBLIC_SIGNALING_URL)
         val code = NativeBridge.generateRoomCode()
         if (code.isNullOrEmpty()) {
-            localMessage.text = "⚠ ルームコードを作れなかったよ。もう一度試してね"
+            showLocalMessage(MSG_JOIN, "⚠ ルームコードを作れなかったよ。もう一度試してね")
             restorePendingInvite()
             return
         }
@@ -1262,6 +1575,9 @@ class MainActivity : Activity() {
         }
         joining = true
         joinCancelRequested = false
+        // 前回の接続失敗・Bluetooth等の警告は新しい入室では古い表示。
+        // 前面サービス警告だけは、この入室でもまだ有効な可能性があるので残す。
+        clearLocalMessageExcept(MSG_FOREGROUND)
         savedServer = serverUrl
         savedRoom = roomCode
         savedName = displayName
@@ -1270,8 +1586,11 @@ class MainActivity : Activity() {
         // 接続待ちの間に画面を閉じられてもプロセスとマイクを守るため、
         // 接続完了を待たず、まだ前面にいる今のうちに開始する。
         if (!CallService.startCall(this)) {
-            localMessage.text = CallService.consumeError()
-                ?: "⚠ 通話中の前面サービスを開始できませんでした。画面を閉じると音声が切れる場合があります"
+            showLocalMessage(
+                MSG_FOREGROUND,
+                CallService.consumeError()
+                    ?: "⚠ 通話中の前面サービスを開始できませんでした。画面を閉じると音声が切れる場合があります"
+            )
         }
         // joinRoom は接続完了までブロックするので別スレッドで呼ぶ
         Thread {
@@ -1298,16 +1617,15 @@ class MainActivity : Activity() {
                         Thread { NativeBridge.leaveRoom() }.start()
                     }
                     if (createdRoom) restorePendingInvite()
-                    localMessage.text = "接続をキャンセルしました"
+                    showLocalMessage(MSG_JOIN, "接続をキャンセルしました")
                     updateButtons()
                     return@runOnUiThread
                 }
                 joined = ok
                 if (ok) {
                     // 前面サービスの開始失敗警告は入室成功で消さない。
-                    if (!localMessage.text.contains("前面サービス")) {
-                        localMessage.text = ""
-                    }
+                    // それ以外（前回の Bluetooth・共有等）は古い表示なので消す。
+                    clearLocalMessageExcept(MSG_FOREGROUND)
                     roomCodeLabel.text = roomCode
                     pendingRestoreServer = null
                     pendingRestoreCode = null
@@ -1322,7 +1640,7 @@ class MainActivity : Activity() {
                     resetRemoteZoom()
                     // 入室時点の参加者を基準にし、以降の増減だけ通知する。
                     knownPeers = null
-                    noticeLabel.visibility = View.GONE
+                    setNotice("")
                     startAudioThreads()
                     if (createdRoom) {
                         // 入室できてから初めて招待文をコピー済みにする。
@@ -1335,10 +1653,15 @@ class MainActivity : Activity() {
                         // 部屋を作れなかったら前の招待情報へ戻す
                         // （使えない新しい招待を見せない）。
                         restorePendingInvite()
-                        localMessage.text =
+                        showLocalMessage(
+                            MSG_JOIN,
                             "⚠ 部屋を作れませんでした。招待文はコピーしていません。もう一度「部屋を作る」を押してね"
+                        )
                     } else {
-                        localMessage.text = "⚠ 接続できませんでした。招待文と回線を確認してもう一度試してね"
+                        showLocalMessage(
+                            MSG_JOIN,
+                            "⚠ 接続できませんでした。招待文と回線を確認してもう一度試してね"
+                        )
                     }
                     toast("接続できませんでした")
                 }
@@ -1353,7 +1676,7 @@ class MainActivity : Activity() {
             // ので、完了後に即退出する（leaveRoom はその完了を待つ）。
             if (joinCancelRequested) return
             joinCancelRequested = true
-            localMessage.text = "接続をキャンセルしています…"
+            showLocalMessage(MSG_JOIN, "接続をキャンセルしています…")
             updateButtons()
             Thread { NativeBridge.leaveRoom() }.start()
             return
@@ -1361,8 +1684,7 @@ class MainActivity : Activity() {
         if (!joined || leaving) return
         joined = false
         leaving = true
-        localMessage.text = ""
-        localMessage.setOnClickListener(null)
+        clearLocalMessage()
         // ミュート状態は次回入室でも保持する。
         stopAudioThreads()
         // 退出で前面サービスも止める（共有中でも一緒に止まる）。
@@ -1376,7 +1698,7 @@ class MainActivity : Activity() {
         lastVideoEpoch = -1L
         resetRemoteZoom()
         knownPeers = null
-        noticeLabel.visibility = View.GONE
+        setNotice("")
         exitFullscreen()
         updateButtons()
         // 退出完了まで再入室を止める（先に再入室すると、遅れて終わる
@@ -1406,8 +1728,11 @@ class MainActivity : Activity() {
             updateButtons()
             if (!CallService.stopShare(this)) {
                 shareStopPending = false
-                localMessage.text = CallService.consumeError()
-                    ?: "⚠ 画面共有を止められませんでした。もう一度押してね"
+                showLocalMessage(
+                    MSG_SHARE,
+                    CallService.consumeError()
+                        ?: "⚠ 画面共有を止められませんでした。もう一度押してね"
+                )
                 updateButtons()
             }
             return
@@ -1427,23 +1752,27 @@ class MainActivity : Activity() {
         shareConsentPending = false
         if (resultCode == RESULT_OK && data != null && joined && !leaving) {
             // 許可が下りたら前回の共有エラー表示は消す。
-            if (localMessage.text.contains("画面共有")) {
-                localMessage.text = ""
-            }
+            clearLocalMessage(MSG_SHARE)
             // 同意結果は前面サービスへ渡し、サービス側で VirtualDisplay を作る。
             // 開始失敗はサービス側から consumeError 経由で UI に出る。
             shareStartDeadlineMs = SystemClock.uptimeMillis() + SHARE_START_TIMEOUT_MS
             if (!CallService.startShare(this, resultCode, data)) {
                 shareStartDeadlineMs = 0L
-                localMessage.text = CallService.consumeError()
-                    ?: "⚠ 画面共有を開始できませんでした。もう一度「画面を共有」を押してね"
+                showLocalMessage(
+                    MSG_SHARE,
+                    CallService.consumeError()
+                        ?: "⚠ 画面共有を開始できませんでした。もう一度「画面を共有」を押してね"
+                )
                 toast("画面共有を開始できませんでした")
             }
         } else if (resultCode == RESULT_OK) {
             // 同意画面の間に退出していたら共有は始めない。
-            localMessage.text = "⚠ 退出したため画面共有は開始しませんでした"
+            showLocalMessage(MSG_SHARE, "⚠ 退出したため画面共有は開始しませんでした")
         } else {
-            localMessage.text = "⚠ 画面共有が許可されませんでした。共有するには同意画面で「今すぐ開始」を選んでね"
+            showLocalMessage(
+                MSG_SHARE,
+                "⚠ 画面共有が許可されませんでした。共有するには同意画面で「今すぐ開始」を選んでね"
+            )
             toast("画面共有が許可されませんでした")
         }
         updateButtons()
@@ -1460,16 +1789,16 @@ class MainActivity : Activity() {
                 checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) ==
                 PackageManager.PERMISSION_GRANTED
             if (granted && pendingBluetoothRoute && audioActive) {
-                if (localMessage.text.contains("Bluetooth")) {
-                    localMessage.text = ""
-                }
+                clearLocalMessage(MSG_BLUETOOTH)
                 applyAudioRoute()
             } else if (!granted) {
                 speakerOn = true
                 if (audioActive) applyAudioRoute()
-                localMessage.text =
+                showLocalMessage(
+                    MSG_BLUETOOTH,
                     "⚠ Bluetoothの許可がないためスピーカーで再生します。" +
                         "設定 > アプリ > Kotori Call > 権限 で許可するとイヤホンが使えます"
+                )
             }
             pendingBluetoothRoute = false
             updateButtons()
@@ -1483,9 +1812,7 @@ class MainActivity : Activity() {
             pendingCreate = false
             if (micGranted) {
                 // 許可が下りたら前回のマイクエラー表示は消す。
-                if (localMessage.text.contains("マイク")) {
-                    localMessage.text = ""
-                }
+                clearLocalMessage(MSG_MIC)
                 // 通知だけ拒否されても通話は始める（通知が出ない旨だけ伝える）。
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                     checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
@@ -1500,20 +1827,11 @@ class MainActivity : Activity() {
                 }
             } else {
                 // 恒久拒否後はダイアログが出ないので、設定へ直接飛べるようにする。
-                localMessage.text =
-                    "⚠ マイクの許可がないと声が届きません。ここをタップして設定 > 権限 > マイク を許可して、もう一度押してね"
-                localMessage.setOnClickListener {
-                    try {
-                        startActivity(
-                            Intent(
-                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                Uri.parse("package:$packageName")
-                            )
-                        )
-                    } catch (e: Exception) {
-                        toast("設定を開けませんでした。設定 > アプリ > Kotori Call > 権限 > マイク を許可してね")
-                    }
-                }
+                showLocalMessage(
+                    MSG_MIC,
+                    "⚠ マイクの許可がないと声が届きません。ここをタップして設定 > 権限 > マイク を許可して、もう一度押してね",
+                    opensSettings = true
+                )
                 toast("マイク権限が必要です")
             }
         }
@@ -1521,17 +1839,24 @@ class MainActivity : Activity() {
 
     // ---- マイク / スピーカー ----
 
-    private fun startAudioThreads() {
+    /**
+     * 音声スレッドを開始する。resetRoute=true は新規入室時で、出力先を
+     * イヤホン有無から決め直す。false は Activity再生成後の引き取りで、
+     * 手動で選んだ出力先と SCO 接続状態をそのまま引き継ぐ。
+     */
+    private fun startAudioThreads(resetRoute: Boolean = true) {
         // 新しい世代を発行する。古い世代のスレッドは次に目覚めた時点で
         // 世代不一致となり、何も送らずに終わる（二重送信・二重再生防止）。
         val generation = audioGeneration.incrementAndGet()
         audioOwner = WeakReference(this)
         audioActive = true
-        scoWasConnected = false
-        // イヤホンが繋がっていればそちら、無ければスピーカーから始める。
-        // MODE_IN_COMMUNICATION の既定（受話口寄り）に任せると
-        // タブレットでも小さく聞こえることがあるため明示する。
-        speakerOn = !hasHeadsetDevice()
+        if (resetRoute) {
+            scoWasConnected = false
+            // イヤホンが繋がっていればそちら、無ければスピーカーから始める。
+            // MODE_IN_COMMUNICATION の既定（受話口寄り）に任せると
+            // タブレットでも小さく聞こえることがあるため明示する。
+            speakerOn = !hasHeadsetDevice()
+        }
         applyAudioRoute()
         micThread = Thread({ micLoop(generation) }, "kotori-mic").apply { start() }
         playbackThread = Thread({ playbackLoop(generation) }, "kotori-playback").apply { start() }
@@ -1549,6 +1874,9 @@ class MainActivity : Activity() {
         audioActive = false
         pendingBluetoothRoute = false
         scoWasConnected = false
+        // 通話が終われば Bluetooth・出力先の警告は古い表示になる。
+        clearLocalMessage(MSG_BLUETOOTH)
+        clearLocalMessage(MSG_AUDIO_ROUTE)
         val audioManager = getSystemService(AudioManager::class.java)
         try {
             @Suppress("DEPRECATION")
@@ -1573,6 +1901,11 @@ class MainActivity : Activity() {
     private fun onSpeakerClicked() {
         if (!joined || leaving) return
         speakerOn = !speakerOn
+        if (speakerOn) {
+            // 自分でスピーカーを選んだら Bluetooth 系の警告は役目終了。
+            clearLocalMessage(MSG_BLUETOOTH)
+            clearLocalMessage(MSG_AUDIO_ROUTE)
+        }
         applyAudioRoute()
         updateButtons()
     }
@@ -1704,6 +2037,13 @@ class MainActivity : Activity() {
                         speakerOn || !hasWiredHeadsetDevice()
                 }
             }
+            // 経路が張れたら前回の切替失敗表示は消す。Bluetooth へ
+            // 張れた場合は接続失敗・許可不足の警告も役目終了
+            // （SCO の実接続失敗は scoReceiver が改めて出す）。
+            clearLocalMessage(MSG_AUDIO_ROUTE)
+            if (wantBluetooth) {
+                clearLocalMessage(MSG_BLUETOOTH)
+            }
         } catch (e: Exception) {
             // 経路切替に失敗しても通話自体は続ける。聞こえる方へ戻す。
             try {
@@ -1713,7 +2053,10 @@ class MainActivity : Activity() {
                 // ここまで失敗したら表示だけ出す
             }
             speakerOn = true
-            localMessage.text = "⚠ 音声の出力先を切り替えられませんでした。スピーカーで再生します"
+            showLocalMessage(
+                MSG_AUDIO_ROUTE,
+                "⚠ 音声の出力先を切り替えられませんでした。スピーカーで再生します"
+            )
         }
     }
 
@@ -1729,7 +2072,14 @@ class MainActivity : Activity() {
         )
         if (minBuffer <= 0) {
             if (isCurrentGeneration(generation)) {
-                runOnUiThread { localMessage.text = "⚠ マイクを初期化できません。設定 > アプリ > Kotori Call > 権限 > マイク を確認してね"; toast("マイクを初期化できません") }
+                runOnUiThread {
+                    showLocalMessage(
+                        MSG_MIC,
+                        "⚠ マイクを初期化できません。設定 > アプリ > Kotori Call > 権限 > マイク を確認してね",
+                        opensSettings = true
+                    )
+                    toast("マイクを初期化できません")
+                }
             }
             return
         }
@@ -1747,14 +2097,24 @@ class MainActivity : Activity() {
                 .build()
         } catch (e: Exception) {
             if (isCurrentGeneration(generation)) {
-                runOnUiThread { localMessage.text = "⚠ マイクを初期化できません。設定 > アプリ > Kotori Call > 権限 > マイク を確認してね"; toast("マイクを初期化できません") }
+                runOnUiThread {
+                    showLocalMessage(
+                        MSG_MIC,
+                        "⚠ マイクを初期化できません。設定 > アプリ > Kotori Call > 権限 > マイク を確認してね",
+                        opensSettings = true
+                    )
+                    toast("マイクを初期化できません")
+                }
             }
             return
         }
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
             if (isCurrentGeneration(generation)) {
-                runOnUiThread { localMessage.text = "⚠ マイクを初期化できません（48kHz非対応の可能性）"; toast("マイクを初期化できません") }
+                runOnUiThread {
+                    showLocalMessage(MSG_MIC, "⚠ マイクを初期化できません（48kHz非対応の可能性）")
+                    toast("マイクを初期化できません")
+                }
             }
             return
         }
@@ -1914,6 +2274,48 @@ class MainActivity : Activity() {
         @Volatile private var savedRoom = ""
         @Volatile private var savedName = ""
         @Volatile private var audioOwner: WeakReference<MainActivity>? = null
+        // 以下も再生成で失うと操作不能・古い表示・誤通知につながるため
+        // プロセス単位で保持する。
+        @Volatile private var stateKnownPeers: List<String>? = null
+        @Volatile private var statePlaybackVolume = 1f
+        @Volatile private var stateVolumeLoaded = false
+        @Volatile private var statePendingRestoreServer: String? = null
+        @Volatile private var statePendingRestoreCode: String? = null
+        @Volatile private var statePendingRestoreLabel: String? = null
+        @Volatile private var statePendingCreate = false
+        @Volatile private var stateNotificationPermissionAsked = false
+        @Volatile private var stateSpeakerOn = true
+        @Volatile private var statePendingBluetoothRoute = false
+        @Volatile private var stateScoWasConnected = false
+        @Volatile private var stateCachedHasBluetooth = false
+        @Volatile private var stateCachedHasWired = false
+        @Volatile private var stateShareConsentPending = false
+        @Volatile private var stateShareStopPending = false
+        @Volatile private var stateShareStartDeadlineMs = 0L
+        /** ローカル案内の実体（カテゴリ・文面・設定リンク有無）。 */
+        @Volatile private var stateLocalMessageCategory = ""
+        @Volatile private var stateLocalMessageText = ""
+        @Volatile private var stateLocalMessageOpensSettings = false
+        /** 入退室通知の直近1件。 */
+        @Volatile private var stateNoticeText = ""
+
+        // ローカル案内のカテゴリ（復旧したものだけ消すための識別子）。
+        private const val MSG_FOREGROUND = "foreground"
+        private const val MSG_SHARE = "share"
+        private const val MSG_BLUETOOTH = "bluetooth"
+        private const val MSG_AUDIO_ROUTE = "audio-route"
+        private const val MSG_MIC = "mic"
+        private const val MSG_JOIN = "join"
+        private const val MSG_NAME = "name"
+        private const val MSG_GENERIC = "generic"
+
+        // 再生成時にフレームワークが入力状態を復元するための固定ID。
+        // 生成のたびに変わる ID では状態が一致せず復元されない。
+        private const val ID_SERVER_INPUT = 1001
+        private const val ID_ROOM_INPUT = 1002
+        private const val ID_NAME_INPUT = 1003
+        private const val ID_CHAT_INPUT = 1004
+        private const val ID_VOLUME_SEEK_BAR = 1005
 
         /** ログイン不要モードの公開ブローカー（kotori-protocol と同じ値）。 */
         const val PUBLIC_SIGNALING_URL = "mqtts://broker.emqx.io:8084/mqtt"

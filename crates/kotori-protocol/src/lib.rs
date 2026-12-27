@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 /// P2P mesh の実用上限。これを超えると各自の上り帯域が厳しくなる。
 pub const MAX_PEERS_PER_ROOM: usize = 8;
 
+/// チャット本文の上限（文字数）。リアクション絵文字もチャットとして送る。
+pub const MAX_CHAT_TEXT_CHARS: usize = 200;
+
 /// ログイン不要モードの既定シグナリング経路（EMQX 公開 MQTT ブローカー）。
 /// アカウント登録なしで誰でも接続できる公開ブローカーを、接続情報
 /// （SDP / ICE）の中継だけに使う。音声・画面は WebRTC で直接届く。
@@ -176,6 +179,12 @@ pub enum ClientMessage {
     SetSharing {
         sharing: bool,
     },
+    /// 同じ部屋の全員へチャット（リアクション絵文字もこれで送る）。
+    /// 送信者名はサーバー／輸送側が保持している名前を使うので、
+    /// ここには本文だけを載せる（名前のなりすまし防止）。
+    Chat {
+        text: String,
+    },
     Ping,
 }
 
@@ -203,6 +212,13 @@ pub enum ServerMessage {
         peer_id: PeerId,
         muted: bool,
         sharing: bool,
+    },
+    /// 誰かからのチャット。`display_name` は送信者が名乗ったものではなく、
+    /// サーバー／輸送側が入室時に受け付けた名前。
+    Chat {
+        peer_id: PeerId,
+        display_name: String,
+        text: String,
     },
     Error {
         code: String,
@@ -665,6 +681,19 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// チャット本文の検証。制御文字（NUL・改行等）を除去して前後空白を
+/// 取り、空・[`MAX_CHAT_TEXT_CHARS`] 文字超えは `None`。
+/// 改行を残すとチャットログの行を偽装できてしまうため除去する。
+/// 絵文字（ZWJ・異体字セレクタ含む）は制御文字ではないので残る。
+pub fn validate_chat_text(text: &str) -> Option<String> {
+    let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_CHAT_TEXT_CHARS {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// 表示名の検証（前後空白を除いて 1〜32 文字）。
 /// 制御文字（NUL・改行等）は除去する。貼り付けで混入すると
 /// 参加者表示が空白化したり、改行で参加者行を偽装できてしまうため。
@@ -889,6 +918,55 @@ mod tests {
         );
         // コードが無ければ CALL をコードとして読まない。
         assert!(Invite::parse("Kotori Call 招待 サーバー: ws://192.168.1.5:8080/ws").is_none());
+    }
+
+    #[test]
+    fn chat_message_json_roundtrip() {
+        let msg = ClientMessage::Chat {
+            text: "こんにちは🐦".into(),
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(json, r#"{"type":"chat","text":"こんにちは🐦"}"#);
+        assert_eq!(serde_json::from_str::<ClientMessage>(&json).unwrap(), msg);
+        let msg = ServerMessage::Chat {
+            peer_id: "peer-1".into(),
+            display_name: "あお".into(),
+            text: "👍".into(),
+        };
+        let json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"chat","peer_id":"peer-1","display_name":"あお","text":"👍"}"#
+        );
+        assert_eq!(serde_json::from_str::<ServerMessage>(&json).unwrap(), msg);
+    }
+
+    #[test]
+    fn chat_text_validation() {
+        assert_eq!(
+            validate_chat_text("  こんにちは  ").as_deref(),
+            Some("こんにちは")
+        );
+        // リアクション絵文字（異体字セレクタ付き含む）はそのまま通る
+        assert_eq!(validate_chat_text("👍").as_deref(), Some("👍"));
+        assert_eq!(validate_chat_text("❤️").as_deref(), Some("❤️"));
+        // 制御文字は除去（改行でのログ行偽装防止）
+        assert_eq!(
+            validate_chat_text("あ\0お\n偽の行\t").as_deref(),
+            Some("あお偽の行")
+        );
+        // 空・空白のみ・制御文字のみは不可
+        assert_eq!(validate_chat_text(""), None);
+        assert_eq!(validate_chat_text("   "), None);
+        assert_eq!(validate_chat_text("\0\n"), None);
+        // 上限ちょうどは可、超えたら不可（文字数で数える）
+        assert!(validate_chat_text(&"あ".repeat(MAX_CHAT_TEXT_CHARS)).is_some());
+        assert_eq!(
+            validate_chat_text(&"あ".repeat(MAX_CHAT_TEXT_CHARS + 1)),
+            None
+        );
+        // 前後空白は上限判定の前に取り除かれる
+        assert!(validate_chat_text(&format!("  {}  ", "あ".repeat(MAX_CHAT_TEXT_CHARS))).is_some());
     }
 
     #[test]
