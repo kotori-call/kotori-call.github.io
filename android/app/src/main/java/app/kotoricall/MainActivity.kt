@@ -321,7 +321,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.5"
+            text = "🐦 Kotori Call v1.0.0-beta.6"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -474,6 +474,8 @@ class MainActivity : Activity() {
         localMessage = TextView(this).apply {
             textSize = 13f
             setTextColor(Color.rgb(166, 124, 82))
+            visibility = View.GONE
+            isClickable = false
         }
         root.addView(localMessage)
         // 再生成前に出ていた案内（権限エラー等）を companion から戻す。
@@ -1228,9 +1230,14 @@ class MainActivity : Activity() {
         if (revision == lastChatRevision) return
         lastChatRevision = revision
         val log = NativeBridge.chatLog().orEmpty()
+        val child = chatScrollView.getChildAt(0)
+        val nearBottom = child == null ||
+            chatScrollView.scrollY + chatScrollView.height >= child.height - (60 * resources.displayMetrics.density)
+        val ownLatest = log.lines().lastOrNull()?.contains("（自分）:") == true
         chatLogView.text = if (log.isEmpty()) "💬 チャットはまだないよ" else log
-        // 最新行が見えるよう末尾へスクロールする。
-        chatScrollView.post { chatScrollView.fullScroll(View.FOCUS_DOWN) }
+        if (nearBottom || ownLatest) {
+            chatScrollView.post { chatScrollView.fullScroll(View.FOCUS_DOWN) }
+        }
     }
 
     /** 入力欄のチャットを送る。送れたら入力欄を空にし、失敗したら残す。 */
@@ -1358,6 +1365,10 @@ class MainActivity : Activity() {
         if (localMessage.text.toString() != stateLocalMessageText) {
             localMessage.text = stateLocalMessageText
         }
+        localMessage.visibility =
+            if (stateLocalMessageText.isEmpty()) View.GONE else View.VISIBLE
+        localMessage.isClickable =
+            stateLocalMessageOpensSettings && stateLocalMessageText.isNotEmpty()
         if (stateLocalMessageOpensSettings && stateLocalMessageText.isNotEmpty()) {
             localMessage.setOnClickListener {
                 try {

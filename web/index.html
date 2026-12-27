@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.5 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.6 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -66,7 +66,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.5</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.6</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -93,6 +93,7 @@
     <label>マイク</label>
     <div class="meter"><div id="micMeter"></div></div>
     <p class="small" id="micState"></p>
+    <p class="small" id="playState" role="alert"></p>
     <div class="row">
       <button type="button" id="mute">🔇 ミュート</button>
       <button type="button" id="share">🖥 画面を共有</button>
@@ -164,12 +165,17 @@ function fillRandom(bytes){
   for(var i=0;i<bytes.length;i++)bytes[i]=Math.floor(Math.random()*256);
 }
 var playRetryEls=new Set();
+function updatePlayState(){
+  var el=$("playState");
+  if(el)el.textContent=playRetryEls.size?"🔇 音声の自動再生がブロックされてるよ。画面をタップ／クリックすると再生するね":"";
+}
 function safePlay(el){
   try{
     var r=el.play();
-    if(r&&r.catch)r.catch(function(){playRetryEls.add(el);});
-    else playRetryEls.delete(el);
-  }catch(e){playRetryEls.add(el);}
+    if(r&&r.catch)r.then(function(){playRetryEls.delete(el);updatePlayState();},
+      function(){playRetryEls.add(el);updatePlayState();});
+    else{playRetryEls.delete(el);updatePlayState();}
+  }catch(e){playRetryEls.add(el);updatePlayState();}
 }
 // 自動再生がブロックされた音声・映像は、次のタップ/クリックで再試行する
 ["pointerdown","click","keydown"].forEach(function(ev){
@@ -596,10 +602,10 @@ function ensureMic(){
 }
 async function ensureMicInternal(){
   if(state.micTrack)return true;
+  var micGen=state.enterGen||0;
   try{
     if(!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia))
       throw new Error("このブラウザはマイク取得に対応してないよ");
-    var micGen=state.enterGen||0;
     var stream=await navigator.mediaDevices.getUserMedia({
       audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
     if(state.leaving||micGen!==(state.enterGen||0)){
@@ -626,6 +632,7 @@ async function ensureMicInternal(){
     try{startMeter(stream,$("micMeter"));}catch(e){}
     return true;
   }catch(e){
+    if(state.leaving||micGen!==(state.enterGen||0))return false;
     const byName={
       NotAllowedError:"マイクの許可が拒否されてるよ。ブラウザ／端末の設定からマイクを「許可」にして、もう一度試してね",
       PermissionDeniedError:"マイクの許可が拒否されてるよ。ブラウザの設定からマイクを「許可」にしてね",
@@ -771,9 +778,10 @@ function appendChatMessage(name,text,own){
   nameEl.textContent=name; // textContent なのでHTMLとして解釈されない
   li.appendChild(nameEl);
   li.appendChild(document.createTextNode(text));
+  var nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<60;
   log.appendChild(li);
   while(log.children.length>50)log.removeChild(log.children[0]);
-  log.scrollTop=log.scrollHeight;
+  if(own||nearBottom)log.scrollTop=log.scrollHeight;
 }
 function clearChatLog(){
   var log=$("chatLog");
@@ -1030,6 +1038,7 @@ function attachZoom(frame,video,isEnabled){
     return {dist:Math.hypot(a.x-b.x,a.y-b.y),mid:{x:(a.x+b.x)/2,y:(a.y+b.y)/2}};
   }
   frame.addEventListener("pointerdown",e=>{
+    if(e.target&&e.target.closest&&e.target.closest("button"))return;
     if(!isEnabled())return; // 映像なし（NO INPUT SIGNAL）時は無効
     try{frame.setPointerCapture(e.pointerId);}catch(e){}
     pointers.set(e.pointerId,centerPoint(e));
@@ -1065,7 +1074,7 @@ function attachZoom(frame,video,isEnabled){
   }
   frame.addEventListener("pointerup",endPointer);
   frame.addEventListener("pointercancel",endPointer);
-  frame.addEventListener("dblclick",e=>{e.preventDefault();reset();});
+  frame.addEventListener("dblclick",e=>{if(e.target&&e.target.closest&&e.target.closest("button"))return;e.preventDefault();reset();});
   frame.addEventListener("wheel",e=>{
     if(!isEnabled())return; // 映像なし時はページスクロールを妨げない
     e.preventDefault();
@@ -1194,6 +1203,9 @@ async function createPeerInternal(info){
   const fsExitBtn=document.createElement("button");
   fsExitBtn.type="button"; fsExitBtn.className="fsExitBtn";
   fsExitBtn.textContent="✕ 全画面を閉じる";
+  ["pointerdown","pointerup","click","dblclick"].forEach(function(ev){
+    fsExitBtn.addEventListener(ev,function(e){e.stopPropagation();});
+  });
   fsExitBtn.onclick=function(){
     var exit=document.exitFullscreen||document.webkitExitFullscreen
       ||document.mozCancelFullScreen||document.msExitFullscreen;
@@ -1312,6 +1324,9 @@ async function handleSignalSerial(from,payload){
 function removePeer(id){
   const p=state.peers.get(id); if(!p)return;
   try{p.pc.close();}catch(e){}
+  if(p.audioEl)playRetryEls.delete(p.audioEl);
+  if(p.videoEl)playRetryEls.delete(p.videoEl);
+  updatePlayState();
   for(const t of p.dummyTracks||[])try{t.stop();}catch(e){}
   if(p.figure)p.figure.remove();
   state.peers.delete(id);

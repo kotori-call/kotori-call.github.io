@@ -5,6 +5,7 @@ struct ContentView: View {
     @StateObject private var model = CallViewModel()
     /// 相手画面の全画面表示（fullScreenCover）中か。
     @State private var showFullscreen = false
+    @State private var chatNearBottom = true
     /// 相手画面のズーム状態。NO INPUT SIGNAL で映像ビューが消えても
     /// 等倍に戻らないよう、ここ（親）で保持して Binding で渡す。
     /// 通常表示と全画面表示でも同じ状態を共有する。
@@ -74,7 +75,7 @@ struct ContentView: View {
 
     private var header: some View {
         VStack(spacing: 4) {
-            Text("🐦 Kotori Call v1.0.0-beta.5")
+            Text("🐦 Kotori Call v1.0.0-beta.6")
                 .font(.largeTitle.bold())
             Text("友達と話すための、小さな通話アプリ")
                 .font(.subheadline)
@@ -312,13 +313,16 @@ struct ContentView: View {
                                 }
                                 .id(message.id)
                             }
+                            Color.clear.frame(height: 1)
+                                .onAppear { chatNearBottom = true }
+                                .onDisappear { chatNearBottom = false }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxHeight: 220)
                     .onChange(of: model.chatMessages.last?.id) { _ in
-                        // 新着で最新までスクロールする
-                        if let last = model.chatMessages.last {
+                        // 自分の送信か最下部付近を見ている時だけ追従する
+                        if let last = model.chatMessages.last, last.own || chatNearBottom {
                             withAnimation {
                                 proxy.scrollTo(last.id, anchor: .bottom)
                             }
