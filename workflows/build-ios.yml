@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-ios:
-    runs-on: macos-latest
+    runs-on: macos-26-intel  # arm64 pool capacity shortage; Intel pool is separate
     steps:
       - uses: actions/checkout@v4
 

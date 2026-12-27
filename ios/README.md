@@ -114,3 +114,4 @@ Xcode で直接開く場合は、先に手順1の Rust staticlib をビルドし
 
 macOSランナーを確保できずにIPAビルドが失敗した場合は、コードの問題ではないので再pushして再実行する。
 （2026-12-27 beta.7 IPA再実行メモ）
+（macOS arm64ランナー不足のためIntelランナー版workflowを用意）
