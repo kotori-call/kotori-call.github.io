@@ -111,3 +111,5 @@ Xcode で直接開く場合は、先に手順1の Rust staticlib をビルドし
 | `ios/build-ipa.sh` | 未署名IPAビルドスクリプト（macOS） |
 | `crates/kotori-ios/` | Rust staticlib（C ABI、Android の JNI 版と対） |
 | `.github/workflows/build-ios.yml` | GitHub Actions（macos-latest、未署名IPA Artifact） |
+
+macOSランナーを確保できずにIPAビルドが失敗した場合は、コードの問題ではないので再pushして再実行する。
