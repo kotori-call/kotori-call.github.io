@@ -824,7 +824,7 @@ class MainActivity : Activity() {
         )
         fullscreenOverlay = overlay
         isFullscreen = true
-        setImmersive(true)
+        setImmersiveBars(true)
         // 枠の大きさが変わるのでズームの移動クランプを合わせ直す。
         applyRemoteZoom()
     }
@@ -834,7 +834,7 @@ class MainActivity : Activity() {
         val overlay = fullscreenOverlay
         fullscreenOverlay = null
         isFullscreen = false
-        setImmersive(false)
+        setImmersiveBars(false)
         if (overlay != null) {
             overlay.removeView(remoteFrame)
             (window.decorView as ViewGroup).removeView(overlay)
@@ -855,7 +855,7 @@ class MainActivity : Activity() {
     /** システムバーの表示/非表示。API 30+ は WindowInsetsController、
      *  Android 9〜10 は旧 systemUiVisibility フラグを使う。 */
     @Suppress("DEPRECATION")
-    private fun setImmersive(hide: Boolean) {
+    private fun setImmersiveBars(hide: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val controller = window.insetsController ?: return
             if (hide) {
