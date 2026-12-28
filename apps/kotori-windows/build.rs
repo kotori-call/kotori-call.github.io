@@ -18,7 +18,7 @@ fn embed_windows_resources() {
     let ico_path = std::path::Path::new(&out).join("kotori.ico");
     std::fs::write(&ico_path, make_ico()).expect("write ico");
     let version =
-        std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0-beta.16".to_string());
+        std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "1.0.0-beta.17".to_string());
     let mut res = winresource::WindowsResource::new();
     res.set_icon(ico_path.to_str().expect("ico path"));
     // Explorer のプロパティ「詳細」に出る情報。文字列は rc.exe の
@@ -43,9 +43,9 @@ fn embed_windows_resources() {
     }
 }
 
-/// "1.0.0-beta.16" のようなバージョン文字列を VERSIONINFO の u64 形式
+/// "1.0.0-beta.17" のようなバージョン文字列を VERSIONINFO の u64 形式
 /// （major<<48 | minor<<32 | patch<<16）に詰める。
-/// プレリリース表記（"1.0.0-beta.16-beta"）の末尾は数字部分だけ使う。
+/// プレリリース表記（"1.0.0-beta.17-beta"）の末尾は数字部分だけ使う。
 #[cfg_attr(not(windows), allow(dead_code))]
 fn pack_version(version: &str) -> u64 {
     let mut parts = [0u64; 3];

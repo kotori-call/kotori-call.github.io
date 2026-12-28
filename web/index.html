@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.16 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.17 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -71,7 +71,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.16</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.17</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -381,6 +381,7 @@ class MqttSignaling{
     this.pendingChats=(initialState&&initialState.pendingChats)||[]; // 入室完了前に届いた分
     this.joinedAtMs=0; this.peers=new Map(); this.pending=[];
     this.notified=new Set(); // 着席7人としてUIへ通知済みの相手（定員ゲート）
+    this.waitingSig=null; // 待機者表示の署名（変化時だけ再描画通知）
     this.seen=new Set(); this.buf=new Uint8Array(0);
     this.packetId=1; this.connacked=false; this.subacked=false; this.subPacketId=null;
     this.subackTimer=null; this.claimed=false; this.joined=false;
@@ -558,11 +559,36 @@ class MqttSignaling{
     // 名前はキューに保持済みで、上限64と400ms間引きで足りる。
     this.pumpChatQueue();
   }
+  // 上限付きでチャットを積む。seq は表示前に確定するので、ここで
+  // 落とした文は再送でも復元されない。連投者の滞留が他人の文を
+  // 押し出さないよう、同じ相手が8件以上滞留していたらその相手の
+  // 最古を、全体上限では滞留最多の相手の最古を落とす。
+  pushChatCapped(list,item,cap){
+    var sameCount=0,firstSame=-1;
+    for(var i=0;i<list.length;i++){
+      if(list[i].peerId===item.peerId){
+        sameCount++; if(firstSame<0)firstSame=i;
+      }
+    }
+    if(sameCount>=8){
+      list.splice(firstSame,1);
+    }else if(list.length>=cap){
+      var counts={},bestId=null,bestCount=0;
+      for(var j=0;j<list.length;j++){
+        var id=list[j].peerId;
+        counts[id]=(counts[id]||0)+1;
+        if(counts[id]>bestCount){bestCount=counts[id];bestId=id;}
+      }
+      for(var k=0;k<list.length;k++){
+        if(list[k].peerId===bestId){list.splice(k,1);break;}
+      }
+    }
+    list.push(item);
+  }
   queueChat(peerId,name,text){
     // 上限はpendingChats上限50以上にする（入室時に一括投入される
     // 復元分が上限20で静かに落ちないように）
-    if(this.chatQueue.length>=64)this.chatQueue.shift();
-    this.chatQueue.push({peerId:peerId,name:name,text:text});
+    this.pushChatCapped(this.chatQueue,{peerId:peerId,name:name,text:text},64);
     this.pumpChatQueue();
   }
   pumpChatQueue(){
@@ -615,21 +641,23 @@ class MqttSignaling{
     if(!p.peer||p.peer.peer_id!==peerId)return;
     const now=Math.floor(Date.now()/1000);
     if(retain&&now-p.ts>90)return;
-    if(p.ts>now+300)return;
+    // 未来tsは捨てない（時計が5分超進んだ端末が見えなくなるため）。
+    // claim時刻は下の補正で自分の時計の枠へ写す。
     // 書式文字だけ等で空になった名前は「テスト」として扱う
     // （相手自体を無視して通話・チャットまで落とさない）
     const name=sanitizeDisplayName(p.peer.display_name)||"テスト";
     if([...name].length>32)return;
     let joinedAt=p.joined_at_ms||0;
     // 時計ずれ補正（ネイティブ版と同じ）: ts と受信時刻の差が
-    // 10秒を超えたら claim 時刻も同じだけ寄せる（±5分まで）。
+    // 10秒を超えたら claim 時刻も同じだけ寄せる（上限なし）。
     // 時計が遅れた9人目が先着扱いで正規参加者を追い出さないため。
+    // 補正後の claim は未来に置かない（「今」扱い＝後着側で安全）。
     if(joinedAt>0&&typeof p.ts==="number"){
       var skewMs=Date.now()-p.ts*1000;
       if(Math.abs(skewMs)>10000){
-        joinedAt+=Math.max(-300000,Math.min(300000,skewMs));
+        joinedAt+=skewMs;
         if(joinedAt<0)joinedAt=0;
-        if(joinedAt>Date.now()+300000)joinedAt=Date.now()+300000;
+        if(joinedAt>Date.now())joinedAt=Date.now();
       }
     }
     if(joinedAt>Date.now()+300000)joinedAt=Date.now();
@@ -671,8 +699,9 @@ class MqttSignaling{
           }else{
             this.queueChat(peerId,fixedName,chat.text);
           }
-        }else if(this.pendingChats.length<50){
-          this.pendingChats.push({peerId:peerId,name:fixedName,text:chat.text});
+        }else{
+          this.pushChatCapped(this.pendingChats,
+            {peerId:peerId,name:fixedName,text:chat.text},50);
         }
       }
     }
@@ -722,6 +751,13 @@ class MqttSignaling{
         self.pending=rest;
       }
     });
+    // 待機者の到着・退出だけでも表示を更新する（着席者の入退室が
+    // 起きるまで古いままにしない）。
+    var sig=this.waitingNames().join("\u0001");
+    if(sig!==this.waitingSig){
+      this.waitingSig=sig;
+      if(this.h.onWaitingChanged)this.h.onWaitingChanged();
+    }
   }
   waitingNames(){
     if(!this.joined)return [];
@@ -1100,7 +1136,19 @@ function playNotifySound(joined){
   }catch(e){}
 }
 // ---------- チャット表示（最新50件） ----------
+// タブが隠れている間の新着チャット数をタイトルに出す（戻ったら消す）。
+var baseTitle=document.title,unreadChatCount=0;
+function noteUnreadChat(){
+  if(!document.hidden)return;
+  unreadChatCount++;
+  document.title="("+unreadChatCount+") "+baseTitle;
+}
+function clearUnreadChat(){
+  unreadChatCount=0;
+  document.title=baseTitle;
+}
 function appendChatMessage(name,text,own){
+  if(!own)noteUnreadChat();
   var log=$("chatLog");
   if(!log)return;
   var li=document.createElement("li");
@@ -2001,6 +2049,7 @@ async function connect(){
       if(gen!==state.connectGen)return;
       appendChatMessage(name,text,false);
     },
+    onWaitingChanged:()=>{if(gen===state.connectGen)renderPeers();},
     onSignal:(from,payload)=>{if(gen===state.connectGen)handleSignal(from,payload);},
     onError:msg=>{
       if(gen!==state.connectGen)return;
@@ -2423,6 +2472,7 @@ window.addEventListener("pagehide",()=>{if(state.sig&&state.joined)state.sig.lea
 // されていることがある。presence を即送り直して復帰を知らせる。
 document.addEventListener("visibilitychange",function(){
   if(document.hidden)return;
+  clearUnreadChat();
   resumeAudioCtx(state.audioCtx);
   if(state.sig&&state.sig.claimed&&!state.leaving){
     try{state.sig.publishPresence();}catch(e){}

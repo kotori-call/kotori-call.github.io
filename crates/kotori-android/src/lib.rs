@@ -109,6 +109,27 @@ fn chat_time_hhmm() -> String {
     format!("{:02}:{:02}", jst / 3600, (jst % 3600) / 60)
 }
 
+/// 表示名の中の状態マーカー文字列にゼロ幅スペースを挟み、Kotlin/Swift 側の
+/// statusText 文字列解析（入退室差分）と衝突させない。見た目は変わらない。
+/// 例: 名前「🟢 あ・🎙話してます」が発話トグルで別名に化けて
+/// 入室＋退出通知が誤発火するのを防ぐ。
+fn escape_status_markers(name: &str) -> String {
+    let mut s = name.to_string();
+    for marker in [
+        "・🎙話してます",
+        "・接続済",
+        "・接続中…",
+        "・ミュート中",
+        "・画面共有中",
+    ] {
+        s = s.replace(marker, &marker.replacen('・', "・\u{200b}", 1));
+    }
+    if let Some(rest) = s.strip_prefix("🟢 ") {
+        s = format!("🟢\u{200b} {rest}");
+    }
+    s
+}
+
 impl Shared {
     const fn new() -> Self {
         Self {
@@ -349,7 +370,7 @@ impl Shared {
         let self_label = if self.self_name.is_empty() {
             "テスト（自分）".to_string()
         } else {
-            format!("{}（自分）", self.self_name)
+            format!("{}（自分）", escape_status_markers(&self.self_name))
         };
         let mut me = if self.self_speaking && !self.muted {
             format!("🟢 {self_label}・🎙話してます")
@@ -370,9 +391,12 @@ impl Shared {
         for peer in &self.peers {
             let speaking = self.speaking.contains(&peer.peer_id) && !peer.muted;
             let mut line = if speaking {
-                format!("\n🟢 {}・🎙話してます", peer.display_name)
+                format!(
+                    "\n🟢 {}・🎙話してます",
+                    escape_status_markers(&peer.display_name)
+                )
             } else {
-                format!("\n{}", peer.display_name)
+                format!("\n{}", escape_status_markers(&peer.display_name))
             };
             line.push_str(if self.connected.contains(&peer.peer_id) {
                 "・接続済"
@@ -1131,6 +1155,16 @@ mod tests {
         let text = shared.status_text();
         assert!(text.contains("🟢 テスト（自分）・🎙話してます"));
         assert!(text.contains("🟢 あお・🎙話してます・接続中…"));
+    }
+
+    #[test]
+    fn status_markers_in_display_name_are_escaped() {
+        // 細工した表示名が発話マーカーと衝突しない（ゼロ幅スペース入り）。
+        let escaped = escape_status_markers("🟢 あ・🎙話してます・接続済");
+        assert!(!escaped.starts_with("🟢 "));
+        assert!(!escaped.contains("・🎙話してます"));
+        assert!(!escaped.contains("・接続済"));
+        assert_eq!(escape_status_markers("あお"), "あお");
     }
 
     #[test]

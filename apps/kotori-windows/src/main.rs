@@ -518,6 +518,8 @@ enum UiEvent {
     },
     /// 自分のチャットが実際に送れた（自分のログ表示用）。
     ChatSent(String),
+    /// 送れなかった自分のチャット本文（入力欄へ復元するため返す）。
+    ChatFailed(String),
     /// 友達に伝える接続先（ws://<このPCのIP>:8080/ws）と、その種類。
     InviteUrl(String, InviteKind),
     /// 切断。入室失敗などの理由があれば表示する（無ければ「切断しました」）。
@@ -594,6 +596,17 @@ fn chat_time_hhmm() -> String {
         .unwrap_or(0);
     let jst = (secs + 9 * 3600) % 86400;
     format!("{:02}:{:02}", jst / 3600, (jst % 3600) / 60)
+}
+
+/// 送れなかったチャット本文を入力欄へ戻す。入力中（空でない）なら
+/// 上書きせず false。
+fn restore_failed_chat(input: &mut String, text: String) -> bool {
+    if input.is_empty() {
+        *input = text;
+        true
+    } else {
+        false
+    }
 }
 
 /// チャットログへ1件積み、最新 [`CHAT_LOG_MAX`] 件だけ残す。
@@ -1445,6 +1458,9 @@ fn spawn_call_thread(
                                         // 無上限に溜めない（連打分が後から
                                         // 一斉に届くのを防ぐ）。
                                         if pending_chats.len() >= 32 {
+                                            // 本文を UI へ返して入力欄に復元する
+                                            // （ステータスだけだと打った文が消える）。
+                                            let _ = event_tx.send(UiEvent::ChatFailed(text));
                                             let _ = event_tx.send(UiEvent::Status(
                                                 "チャットが詰まってるよ。少し待って送ってね"
                                                     .into(),
@@ -1454,7 +1470,10 @@ fn spawn_call_thread(
                                             flush_pending_chats!();
                                         }
                                     }
-                                    _ => {
+                                    other => {
+                                        if let Some(text) = other {
+                                            let _ = event_tx.send(UiEvent::ChatFailed(text));
+                                        }
                                         let _ = event_tx.send(UiEvent::Status(
                                             "チャットを送れませんでした（部屋に入ってから送ってね）"
                                                 .into(),
@@ -2048,6 +2067,15 @@ impl KotoriApp {
                         self.push_notice(format!("💬 {display_name}: {text}"));
                     }
                     push_chat_log(&mut self.chat_log, display_name, text);
+                }
+                UiEvent::ChatFailed(text) => {
+                    // 入力欄が空の時だけ復元する（次の文を打っている
+                    // 最中に上書きしない）。
+                    if restore_failed_chat(&mut self.chat_input, text) {
+                        self.set_transient_status(
+                            "送れなかったので入力欄に戻したよ。少し待って送ってね".into(),
+                        );
+                    }
                 }
                 UiEvent::ChatSent(text) => {
                     let name = if self.self_name.is_empty() {

@@ -337,11 +337,10 @@ fn validate_presence(
         return None;
     }
     // 古い retained（異常終了の残り）は無視する。未来に大きくずれた
-    // 時刻も信用しない（時計ずれの許容は5分まで）。
+    // ts は捨てない: 時計が5分超進んだ端末の presence まで捨てると
+    // その人が部屋にいること自体が見えなくなる。claim 時刻の補正で
+    // 自分の時計の枠へ写す（下記）ので順序は保たれる。
     if retain && now.saturating_sub(payload.ts) > 90 {
-        return None;
-    }
-    if payload.ts > now.saturating_add(300) {
         return None;
     }
     let display_name = validate_display_name(&payload.peer.display_name).ok()?;
@@ -351,7 +350,9 @@ fn validate_presence(
     // 送信者の時計がずれているとみなし、claim 時刻も同じだけ寄せる。
     // 寄せないと、時計が遅れた9人目が先着扱いで正規参加者を
     // 追い出したり、進んだ端末が常に後着扱いになったりする。
-    // 補正は±5分まで（ts の未来許容と同じ範囲）。
+    // 補正量に上限は付けない（時計が何時間ずれていても写せる）。
+    // ただし補正後の claim は未来に置かない（「今」扱い＝後着側で安全。
+    // joined_at_ms を細工して先着を取る手口は従来から可能で悪化しない）。
     // 10秒以下は heartbeat の間隔・遅延の範囲なので触らない
     // （長く在室している人の claim 時刻をずらさないため）。
     let joined_at_ms = if payload.joined_at_ms == 0 {
@@ -359,8 +360,8 @@ fn validate_presence(
     } else {
         let skew_ms = now_ms as i128 - i128::from(payload.ts) * 1000;
         if skew_ms.abs() > 10_000 {
-            let corrected = i128::from(payload.joined_at_ms) + skew_ms.clamp(-300_000, 300_000);
-            corrected.clamp(0, i128::from(now_ms) + 300_000) as u64
+            let corrected = i128::from(payload.joined_at_ms) + skew_ms;
+            corrected.clamp(0, i128::from(now_ms)) as u64
         } else if payload.joined_at_ms > now_ms.saturating_add(300_000) {
             now_ms
         } else {
@@ -1200,10 +1201,22 @@ mod tests {
         assert!(!is_valid_peer_id("p-a/b"));
         assert!(!is_valid_peer_id("p-#"));
         assert!(!is_valid_peer_id("p-+"));
-        // 古い retained と未来すぎる時刻は弾く。
+        // 古い retained は弾く。
         let old = presence("p-1", "あお");
         assert!(validate_presence("p-1", &old, true, 1_000 + 91, 1_000_000).is_none());
-        assert!(validate_presence("p-1", &old, false, 1_000 - 301, 1_000_000).is_none());
+        // 時計が1時間進んだ端末（ts/joined とも +3600秒）も捨てず、
+        // claim は自分の時計の枠（入室5秒前）へ写る。
+        let mut fast = presence("p-1", "あお");
+        fast.ts = 1_000 + 3_600;
+        fast.joined_at_ms = (1_000 + 3_600) * 1_000 - 5_000;
+        let (_, joined) = validate_presence("p-1", &fast, false, 1_000, 1_000_000).unwrap();
+        assert_eq!(joined, 995_000);
+        // 時計が1時間遅れた端末も同様に写る（live heartbeat 前提）。
+        let mut slow = presence("p-1", "あお");
+        slow.ts = 4_600; // 受信側 now=8_200 に対して1時間遅れ
+        slow.joined_at_ms = 4_600_000 - 5_000;
+        let (_, joined) = validate_presence("p-1", &slow, false, 8_200, 8_200_000).unwrap();
+        assert_eq!(joined, 8_195_000);
         // 表示名が不正なら弾く。
         let bad_name = presence("p-1", "   ");
         assert!(validate_presence("p-1", &bad_name, false, 1_000, 1_000_000).is_none());
