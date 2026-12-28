@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.12 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.13 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -71,7 +71,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.12</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.13</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -1820,7 +1820,7 @@ function backToLobby(msg){
   clearPeers();
   state.joined=false; state.sig=null; state.fatalJoinError=null;
   state.shareStarting=false; state.shareToken=null;
-  if(state.sharing)stopShare();
+  if(state.sharing||state.screenTrack)stopShare();
   stopMic();
   clearPeerNotice();
   clearChatLog();
@@ -2025,7 +2025,7 @@ $("cancelEnter").onclick=()=>{
     state.connectGen++;
     clearTimeout(state.reconnectTimer);
     state.shareStarting=false; state.shareToken=null;
-    if(state.sharing)stopShare();
+    if(state.sharing||state.screenTrack)stopShare();
     if(state.sig){state.sig.leave();state.sig=null;}
     state.joined=false;
     clearPeers();
@@ -2035,6 +2035,7 @@ $("cancelEnter").onclick=()=>{
     $("room").classList.add("hidden");
     $("lobby").classList.remove("hidden");
   }
+  rememberRoomForRejoin(); // キャンセル後も同じ部屋へ入り直せるように
   notice("キャンセルしたよ",true);
 };
 $("rejoin").onclick=()=>{if(state.code&&state.server)enter(state.server,state.code).catch(e=>notice("部屋に戻れなかったよ: "+(e&&e.message?e.message:e)));};
@@ -2228,7 +2229,7 @@ $("leave").onclick=()=>{
   state.connectGen++; // 進行中の接続・再接続を無効化する
   clearTimeout(state.reconnectTimer);
   state.shareStarting=false; state.shareToken=null;
-  if(state.sharing)stopShare();
+  if(state.sharing||state.screenTrack)stopShare();
   if(state.sig){state.sig.leave();state.sig=null;}
   state.joined=false;
   clearPeers();
