@@ -403,9 +403,16 @@ fn should_self_evict(my_id: &str, my_joined_at_ms: u64, others: &[(PeerId, u64)]
     if others.len() < MAX_PEERS_PER_ROOM {
         return false;
     }
+    // 時計ずれ補正は秒精度の ts と受信遅延の分だけ相手の claim を
+    // 後ろへ寄せるため、同時 claim の双方が「相手が後着」と判定して
+    // 9人残ることがある。1秒以内は同着として peer_id で順位を決める
+    // （全員が同じ結論になる）。旧クライアントの 0 は同着範囲外。
     let rank = others
         .iter()
-        .filter(|(id, joined)| (*joined, id.as_str()) < (my_joined_at_ms, my_id))
+        .filter(|(id, joined)| {
+            *joined + 1000 < my_joined_at_ms
+                || (joined.abs_diff(my_joined_at_ms) <= 1000 && id.as_str() < my_id)
+        })
         .count();
     rank >= MAX_PEERS_PER_ROOM
 }
@@ -1407,6 +1414,15 @@ mod tests {
         assert!(should_self_evict("p-8", 1_000, &others));
         let others: Vec<(PeerId, u64)> = tied[1..].to_vec();
         assert!(!should_self_evict("p-0", 1_000, &others));
+        // 時計ずれ補正の偏りで互いの claim が相手側で約1秒後ろに見えても、
+        // 同着扱い（peer_id順）で退出するのは1人だけ。
+        let mut seated: Vec<(PeerId, u64)> = (0..7)
+            .map(|i| (format!("p-{i}"), 1_000 + i as u64 * 2_000))
+            .collect();
+        seated.push(("p-b".into(), 100_900));
+        assert!(!should_self_evict("p-a", 100_000, &seated));
+        seated[7] = ("p-a".into(), 100_900);
+        assert!(should_self_evict("p-b", 100_000, &seated));
         // 旧クライアント（joined_at_ms=0）は先行者扱いで追い出されない。
         let mut others: Vec<(PeerId, u64)> = (0..7)
             .map(|i| (format!("p-{i}"), 1_000 + i as u64))

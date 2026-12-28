@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.17 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.18 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -71,7 +71,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.17</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.18</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -120,7 +120,7 @@
       <button type="button" class="reaction" data-reaction="🐦" aria-label="🐦を送る">🐦</button>
     </div>
     <div class="chatRow">
-      <input id="chatInput" maxlength="200" placeholder="メッセージを入力（200文字まで）" autocomplete="off" aria-label="チャットメッセージ">
+      <input id="chatInput" maxlength="400" placeholder="メッセージを入力（200文字まで）" autocomplete="off" aria-label="チャットメッセージ">
       <button type="button" id="chatSend">送信</button>
     </div>
     <div class="videos" id="videos"></div>
@@ -573,7 +573,7 @@ class MqttSignaling{
     if(sameCount>=8){
       list.splice(firstSame,1);
     }else if(list.length>=cap){
-      var counts={},bestId=null,bestCount=0;
+      var counts=Object.create(null),bestId=null,bestCount=0;
       for(var j=0;j<list.length;j++){
         var id=list[j].peerId;
         counts[id]=(counts[id]||0)+1;
@@ -601,7 +601,7 @@ class MqttSignaling{
     var progress=true;
     while(progress){
       progress=false;
-      var seenPeers={};
+      var seenPeers=Object.create(null);
       for(var i=0;i<this.chatQueue.length;i++){
         var item=this.chatQueue[i];
         if(seenPeers[item.peerId])continue; // 同じ相手の2通目以降は先頭待ち
@@ -735,7 +735,8 @@ class MqttSignaling{
       if(!seatedSet.has(id)){
         self.notified.delete(id);
         // まだ在室している降格は「退出」でなく「待機中」として伝える
-        self.h.onPeerLeft(id,self.peers.has(id));
+        var entry=self.peers.get(id);
+        self.h.onPeerLeft(id,!!entry&&Date.now()-entry.lastSeen<=15000);
       }
     });
     seated.forEach(function(id){
@@ -771,11 +772,15 @@ class MqttSignaling{
     return [...this.peers.values()]
       .filter(e=>Date.now()-e.lastSeen<=15000)
       .map(e=>[e.info.peer_id,e.joinedAtMs])
-      .sort((a,b)=>a[1]-b[1]||(a[0]<b[0]?-1:1));
+      .sort(function(a,b){var d=a[1]-b[1];
+        // 時計ずれ補正の偏り（秒精度ts＋遅延）で同時claimが両方残らないよう
+        // 1秒以内は同着としてpeer_idで順位を決める（ネイティブ版と同じ）
+        if(Math.abs(d)<=1000)return a[0]<b[0]?-1:1;
+        return d;});
   }
   shouldEvict(others){
     if(others.length<MAX_PEERS)return false;
-    const rank=others.filter(([id,j])=>j<this.joinedAtMs||(j===this.joinedAtMs&&id<this.myId)).length;
+    const rank=others.filter(([id,j])=>j<this.joinedAtMs-1000||(Math.abs(j-this.joinedAtMs)<=1000&&id<this.myId)).length;
     return rank>=MAX_PEERS;
   }
   tick(){
@@ -1259,7 +1264,7 @@ function updateQualityText(p){
   if(!p.qualityEl)return;
   var ice=(p.pc&&p.pc.iceConnectionState)||"不明";
   var text;
-  if(p.lastRttMs!==null&&p.lastRttMs!==undefined){
+  if(p.lastRttMs!==null&&p.lastRttMs!==undefined&&(ice==="connected"||ice==="completed")){
     var label=p.lastRttMs<80?"良好":(p.lastRttMs<200?"普通":"不安定");
     text="接続品質: "+label+" 約"+p.lastRttMs+"ms ・ ICE: "+ice;
   }else{
@@ -1344,6 +1349,36 @@ function pollPeerQuality(p){
 function checkIceWatchdog(peer){
   if(!peer.isOfferer||!peer.pc)return;
   const st=peer.pc.iceConnectionState, now=Date.now();
+  // offerが保留期限切れ等で失われると have-local-offer のまま
+  // ICE new/checking で止まり、failed/disconnected 待ちでは復旧しない。
+  // 10秒超えたら rollback して再offerする（5秒間隔・回数上限は共通）。
+  if(peer.pc.signalingState==="have-local-offer"&&peer.offerSentAt&&
+     now-peer.offerSentAt>10000&&st!=="connected"&&st!=="completed"&&
+     !peer.rollbackBusy&&now-(peer.lastRestartAt||0)>=5000&&
+     state.peers.get(peer.info.peer_id)===peer&&state.sig){
+    if(peer.restartAttempts>=6){
+      if(now-(peer.lastRestartAt||0)>=60000)peer.restartAttempts=0;
+      else return;
+    }
+    peer.rollbackBusy=true; peer.lastRestartAt=now;
+    var done=function(ok){
+      peer.rollbackBusy=false;
+      if(state.peers.get(peer.info.peer_id)!==peer||!state.sig)return;
+      if(ok&&peer.pc.signalingState==="stable"){
+        peer.restartAttempts++; peer.lastRestartAt=Date.now();
+        offerTo(peer,false);
+      }else{
+        peer.restartAttempts++; peer.lastRestartAt=Date.now();
+        recreatePeerConnection(peer);
+      }
+    };
+    try{
+      var r=peer.pc.setLocalDescription({type:"rollback"});
+      if(r&&r.then)r.then(function(){done(true);},function(){done(false);});
+      else done(true);
+    }catch(e){done(false);}
+    return;
+  }
   if(st==="connected"||st==="completed"){
     peer.restartAttempts=0; peer.disconnectedSince=0;
     peer.nonStableBadSince=0; return;
@@ -1759,11 +1794,13 @@ async function createPeerInternal(info){
   if(state.peers.has(info.peer_id))return state.peers.get(info.peer_id);
   var PC=window.RTCPeerConnection||window.webkitRTCPeerConnection;
   if(!PC)throw new Error("このブラウザは通話（WebRTC）に対応してないよ。ブラウザを更新してね");
+  var sig0=state.sig;
   // TURN資格が期限1時間前なら更新してから作る（同時呼び出しは共有）
   const ice=await ensureIce();
   if(state.peers.has(info.peer_id))return state.peers.get(info.peer_id);
-  // 資格更新を待つ間に相手が退出・自分が離脱していたら作らない
-  if(!state.sig||!state.sig.peers.has(info.peer_id))return null;
+  // 資格更新を待つ間に退出・降格（満員待機）・再接続していたら作らない。
+  // peers（待機者含む）でなく notified（着席者）で判定する。
+  if(!sig0||state.sig!==sig0||!sig0.notified.has(info.peer_id))return null;
   // ensureIce 待ちの間に届いた共有/ミュート切替を取りこぼさない
   info=state.sig.peers.get(info.peer_id).info||info;
   const pc=new PC({iceServers:ice});
@@ -1873,6 +1910,7 @@ async function createPeerInternal(info){
     // restart 自体は2秒ポーリングの watchdog が行う。ここでは
     // disconnected 開始時刻の記録と、復旧時の回数リセットだけする。
     const st=pc.iceConnectionState;
+    if(st!=="connected"&&st!=="completed")peer.lastRttMs=null;
     if(st==="connected"||st==="completed"){
       peer.restartAttempts=0; peer.disconnectedSince=0;
       peer.nonStableBadSince=0;
@@ -1894,6 +1932,7 @@ async function offerTo(peer,iceRestart){
     await peer.pc.setLocalDescription(offer);
     // 待ちの間に退出・再入室・再接続していたら古い offer は送らない
     if(state.sig!==sig||state.peers.get(peer.info.peer_id)!==peer)return;
+    peer.offerSentAt=Date.now();
     sig.sendSignal(peer.info.peer_id,{kind:"offer",sdp:offer.sdp});
   }catch(e){
     if(state.sig===sig&&state.peers.get(peer.info.peer_id)===peer)
@@ -2453,9 +2492,45 @@ document.addEventListener("keydown",function(e){
     if(tag==="input"||tag==="textarea"||tag==="select"||t.isContentEditable)return;
   }
   if($("room").classList.contains("hidden"))return; // 部屋の中だけ
+  if(state.pttActive)return; // V長押し中はMで状態をずらさない
   e.preventDefault();
   $("mute").click();
 });
+// Vキー長押しでプッシュトゥトーク（Windows版と同じ）。ミュート中だけ、
+// 押している間ミュートを解き、離すと戻す。入力欄・IME・修飾キーは無効。
+function pttEnd(){
+  if(!state.pttActive)return;
+  state.pttActive=false;
+  state.muted=true;
+  if(state.micTrack)state.micTrack.enabled=false;
+  updateMuteButton();
+  if(state.sig)state.sig.setMuted(true);
+  renderPeers();
+}
+document.addEventListener("keydown",function(e){
+  if(e.repeat||e.isComposing||e.ctrlKey||e.metaKey||e.altKey)return;
+  var key=(e.key||"").toLowerCase();
+  if(key!=="v"&&e.code!=="KeyV")return;
+  var t=e.target;
+  if(t){
+    var tag=(t.tagName||"").toLowerCase();
+    if(tag==="input"||tag==="textarea"||tag==="select"||t.isContentEditable)return;
+  }
+  if($("room").classList.contains("hidden"))return;
+  if(!state.muted||!state.micTrack||state.pttActive)return;
+  e.preventDefault();
+  state.pttActive=true;
+  state.muted=false;
+  state.micTrack.enabled=true;
+  updateMuteButton();
+  if(state.sig)state.sig.setMuted(false);
+  renderPeers();
+});
+document.addEventListener("keyup",function(e){
+  var key=(e.key||"").toLowerCase();
+  if(key==="v"||e.code==="KeyV")pttEnd();
+});
+window.addEventListener("blur",pttEnd);
 // 全画面の出入りで枠サイズが変わるので、ズーム位置を枠内に収め直す
 ["fullscreenchange","webkitfullscreenchange","mozfullscreenchange","MSFullscreenChange"].forEach(function(ev){
   document.addEventListener(ev,function(){

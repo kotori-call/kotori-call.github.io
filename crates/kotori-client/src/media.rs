@@ -160,6 +160,7 @@ pub struct H264Encoder {
     inner: openh264::encoder::Encoder,
     profile: ScreenShareProfile,
     frames_since_keyframe: u32,
+    last_keyframe_at: Instant,
 }
 
 impl H264Encoder {
@@ -179,6 +180,7 @@ impl H264Encoder {
             inner,
             profile,
             frames_since_keyframe: 0,
+            last_keyframe_at: Instant::now(),
         })
     }
 
@@ -192,6 +194,7 @@ impl H264Encoder {
     pub fn request_keyframe(&mut self) {
         self.inner.force_intra_frame();
         self.frames_since_keyframe = 0;
+        self.last_keyframe_at = Instant::now();
     }
 
     /// BGRA フレームをプロファイル寸法へ縮小して Annex B の H.264 にする。
@@ -210,9 +213,14 @@ impl H264Encoder {
         // 接続直後やパケットロス後でも復帰できるよう、約2秒ごとに
         // キーフレーム（SPS/PPS+IDR）を出す。
         self.frames_since_keyframe += 1;
-        if self.frames_since_keyframe >= self.profile.max_fps.max(1) * 2 {
+        // 回数基準だけだと静止画面（保持フレーム再送のみ）では
+        // IDR喪失から復旧まで最大2分超かかる。時間基準も併用する。
+        if self.frames_since_keyframe >= self.profile.max_fps.max(1) * 2
+            || self.last_keyframe_at.elapsed() >= Duration::from_secs(2)
+        {
             self.inner.force_intra_frame();
             self.frames_since_keyframe = 0;
+            self.last_keyframe_at = Instant::now();
         }
         let bitstream = self.inner.encode(&yuv).map_err(|e| e.to_string())?;
         let mut out = Vec::new();

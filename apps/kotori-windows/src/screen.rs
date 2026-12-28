@@ -485,7 +485,12 @@ pub fn start(request: CaptureRequest) -> Result<ScreenCapture, String> {
             error,
         }),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err("画面キャプチャの開始がタイムアウトしました".into()),
+        Err(_) => {
+            // 遅れて開始したキャプチャスレッドを止める（停止手段のない
+            // まま並走させない）。
+            stop.store(true, Ordering::SeqCst);
+            Err("画面キャプチャの開始がタイムアウトしました".into())
+        }
     }
 }
 

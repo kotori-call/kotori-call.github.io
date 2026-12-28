@@ -319,7 +319,9 @@ class MainActivity : Activity() {
                 CallService.stopCall(this@MainActivity)
                 return
             }
-            if (joined) uiHandler.postDelayed(this, 2_000L)
+            // 接続中にホームへ戻った場合も監視を続ける（入室完了後に
+            // 終端切断したら上の条件で止まる）。
+            if (joined || joining) uiHandler.postDelayed(this, 2_000L)
         }
     }
 
@@ -345,7 +347,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.17"
+            text = "🐦 Kotori Call v1.0.0-beta.18"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -730,7 +732,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         uiHandler.removeCallbacks(uiTick)
         uiHandler.removeCallbacks(bgDisconnectWatch)
-        if (joined) uiHandler.postDelayed(bgDisconnectWatch, 2_000L)
+        if (joined || joining) uiHandler.postDelayed(bgDisconnectWatch, 2_000L)
         super.onPause()
     }
 

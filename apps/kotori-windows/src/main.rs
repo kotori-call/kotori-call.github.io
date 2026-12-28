@@ -489,7 +489,8 @@ enum UiCommand {
     ScreenBgra(u64, Vec<u8>, u32, u32),
     /// チャット送信（リアクション絵文字含む）。実際に送れたら
     /// UiEvent::ChatSent が返り、UI はそこで自分のログへ出す。
-    SendChat(String),
+    /// 本文と、失敗時に入力欄へ戻してよいか（リアクションは戻さない）。
+    SendChat(String, bool),
 }
 
 /// 通話スレッド → UI への通知。
@@ -519,7 +520,8 @@ enum UiEvent {
     /// 自分のチャットが実際に送れた（自分のログ表示用）。
     ChatSent(String),
     /// 送れなかった自分のチャット本文（入力欄へ復元するため返す）。
-    ChatFailed(String),
+    /// 送れなかった本文と、入力欄へ戻してよいか。
+    ChatFailed(String, bool),
     /// 友達に伝える接続先（ws://<このPCのIP>:8080/ws）と、その種類。
     InviteUrl(String, InviteKind),
     /// 切断。入室失敗などの理由があれば表示する（無ければ「切断しました」）。
@@ -603,6 +605,11 @@ fn chat_time_hhmm() -> String {
 fn restore_failed_chat(input: &mut String, text: String) -> bool {
     if input.is_empty() {
         *input = text;
+        true
+    } else if input.chars().count() + 1 + text.chars().count() <= MAX_CHAT_TEXT_CHARS {
+        // 次の文を打っている最中でも無言で消さない（末尾へ足す）。
+        input.push(' ');
+        input.push_str(&text);
         true
     } else {
         false
@@ -1452,7 +1459,7 @@ fn spawn_call_thread(
                                     }
                                 }
                             }
-                            Some(UiCommand::SendChat(text)) => {
+                            Some(UiCommand::SendChat(text, restore)) => {
                                 match validate_chat_text(&text) {
                                     Some(text) if handle.is_some() => {
                                         // 無上限に溜めない（連打分が後から
@@ -1460,7 +1467,7 @@ fn spawn_call_thread(
                                         if pending_chats.len() >= 32 {
                                             // 本文を UI へ返して入力欄に復元する
                                             // （ステータスだけだと打った文が消える）。
-                                            let _ = event_tx.send(UiEvent::ChatFailed(text));
+                                            let _ = event_tx.send(UiEvent::ChatFailed(text, restore));
                                             let _ = event_tx.send(UiEvent::Status(
                                                 "チャットが詰まってるよ。少し待って送ってね"
                                                     .into(),
@@ -1472,7 +1479,7 @@ fn spawn_call_thread(
                                     }
                                     other => {
                                         if let Some(text) = other {
-                                            let _ = event_tx.send(UiEvent::ChatFailed(text));
+                                            let _ = event_tx.send(UiEvent::ChatFailed(text, restore));
                                         }
                                         let _ = event_tx.send(UiEvent::Status(
                                             "チャットを送れませんでした（部屋に入ってから送ってね）"
@@ -1690,7 +1697,7 @@ impl KotoriApp {
     /// チャット／リアクションを送る。検証を通って通話スレッドへ
     /// 渡せたら true（入力欄を空にしてよい）。自分のログ表示は
     /// 輸送キューへ渡せた時（UiEvent::ChatSent）に回す。
-    fn send_chat(&mut self, text: &str) -> bool {
+    fn send_chat(&mut self, text: &str, restore_on_fail: bool) -> bool {
         if !self.joined {
             self.set_transient_status("チャットは部屋に入ってから送れるよ".into());
             return false;
@@ -1707,7 +1714,9 @@ impl KotoriApp {
             self.set_transient_status(format!("チャットは1〜{MAX_CHAT_TEXT_CHARS}文字で入れてね"));
             return false;
         };
-        self.cmd_tx.send(UiCommand::SendChat(text)).is_ok()
+        self.cmd_tx
+            .send(UiCommand::SendChat(text, restore_on_fail))
+            .is_ok()
     }
 
     /// 入室・退出などの一時通知を積む（古いものから最大4件）。
@@ -2068,12 +2077,23 @@ impl KotoriApp {
                     }
                     push_chat_log(&mut self.chat_log, display_name, text);
                 }
-                UiEvent::ChatFailed(text) => {
-                    // 入力欄が空の時だけ復元する（次の文を打っている
-                    // 最中に上書きしない）。
-                    if restore_failed_chat(&mut self.chat_input, text) {
+                UiEvent::ChatFailed(text, restore) => {
+                    // 切断後に遅れて届いた分は復元しない（前部屋の文を
+                    // 次の部屋へ持ち越さず、切断理由の表示も上書きしない）。
+                    // リアクション（restore=false）も入力欄へ入れない。
+                    if self.joined && restore {
+                        if restore_failed_chat(&mut self.chat_input, text) {
+                            self.set_transient_status(
+                                "送れなかったので入力欄に戻したよ。少し待って送ってね".into(),
+                            );
+                        } else {
+                            self.set_transient_status(
+                                "チャットを送れなかったよ。少し待って送ってね".into(),
+                            );
+                        }
+                    } else if self.joined {
                         self.set_transient_status(
-                            "送れなかったので入力欄に戻したよ。少し待って送ってね".into(),
+                            "リアクションを送れなかったよ。少し待って送ってね".into(),
                         );
                     }
                 }
@@ -3099,7 +3119,7 @@ impl eframe::App for KotoriApp {
                     ui.label("リアクション:");
                     for emoji in ["👍", "❤️", "😂", "🐦"] {
                         if ui.button(emoji).clicked() {
-                            self.send_chat(emoji);
+                            self.send_chat(emoji, false);
                         }
                     }
                 });
@@ -3115,7 +3135,7 @@ impl eframe::App for KotoriApp {
                         && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     if enter_pressed || ui.button("送信").clicked() {
                         let text = self.chat_input.clone();
-                        if self.send_chat(&text) {
+                        if self.send_chat(&text, true) {
                             self.chat_input.clear();
                         }
                         if enter_pressed {
