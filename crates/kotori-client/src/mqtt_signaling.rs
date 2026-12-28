@@ -336,11 +336,10 @@ fn validate_presence(
     if !is_valid_peer_id(topic_peer_id) || payload.peer.peer_id != topic_peer_id {
         return None;
     }
-    // 古い retained（異常終了の残り）は無視する。未来に大きくずれた
-    // ts は捨てない: 時計が5分超進んだ端末の presence まで捨てると
-    // その人が部屋にいること自体が見えなくなる。claim 時刻の補正で
-    // 自分の時計の枠へ写す（下記）ので順序は保たれる。
-    if retain && now.saturating_sub(payload.ts) > 90 {
+    // 古い retained（異常終了の残り）は無視する。未来 ts の retained も
+    // 捨てる: 時計が進んだ端末の異常終了の残りが幽霊として席を塞ぐため。
+    // 実在者なら非 retained heartbeat が数秒で届いて拾える。
+    if retain && (now.saturating_sub(payload.ts) > 90 || payload.ts > now.saturating_add(60)) {
         return None;
     }
     let display_name = validate_display_name(&payload.peer.display_name).ok()?;
@@ -405,13 +404,13 @@ fn should_self_evict(my_id: &str, my_joined_at_ms: u64, others: &[(PeerId, u64)]
     }
     // 時計ずれ補正は秒精度の ts と受信遅延の分だけ相手の claim を
     // 後ろへ寄せるため、同時 claim の双方が「相手が後着」と判定して
-    // 9人残ることがある。1秒以内は同着として peer_id で順位を決める
+    // 9人残ることがある。3秒以内は同着として peer_id で順位を決める
     // （全員が同じ結論になる）。旧クライアントの 0 は同着範囲外。
     let rank = others
         .iter()
         .filter(|(id, joined)| {
-            *joined + 1000 < my_joined_at_ms
-                || (joined.abs_diff(my_joined_at_ms) <= 1000 && id.as_str() < my_id)
+            *joined + 3000 < my_joined_at_ms
+                || (joined.abs_diff(my_joined_at_ms) <= 3000 && id.as_str() < my_id)
         })
         .count();
     rank >= MAX_PEERS_PER_ROOM
@@ -778,10 +777,10 @@ async fn run_mqtt(
                 .iter()
                 .filter_map(|(id, _)| peers.get(id).map(|e| e.info.clone()))
                 .collect();
-            // core の着席7人＋pending24人まで渡す。途中で切ると
+            // core の着席7人＋pending25人まで渡す。途中で切ると
             // 切り捨てた相手は known 扱いのまま二度と PeerJoined が
             // 出ず、席が空いても昇格できない（追跡上限32人以内）。
-            existing.truncate(MAX_PEERS_PER_ROOM - 1 + 24);
+            existing.truncate(MAX_PEERS_PER_ROOM - 1 + 25);
             if !emit_critical(
                 &in_tx,
                 ServerMessage::Joined {
@@ -1211,6 +1210,12 @@ mod tests {
         // 古い retained は弾く。
         let old = presence("p-1", "あお");
         assert!(validate_presence("p-1", &old, true, 1_000 + 91, 1_000_000).is_none());
+        // 未来 ts の retained（時計が進んだ端末の異常終了の残り）は
+        // 幽霊として席を塞ぐので弾く。live heartbeat は通す。
+        let mut ghost = presence("p-1", "あお");
+        ghost.ts = 1_000 + 3_600;
+        assert!(validate_presence("p-1", &ghost, true, 1_000, 1_000_000).is_none());
+        assert!(validate_presence("p-1", &ghost, false, 1_000, 1_000_000).is_some());
         // 時計が1時間進んだ端末（ts/joined とも +3600秒）も捨てず、
         // claim は自分の時計の枠（入室5秒前）へ写る。
         let mut fast = presence("p-1", "あお");
@@ -1414,10 +1419,10 @@ mod tests {
         assert!(should_self_evict("p-8", 1_000, &others));
         let others: Vec<(PeerId, u64)> = tied[1..].to_vec();
         assert!(!should_self_evict("p-0", 1_000, &others));
-        // 時計ずれ補正の偏りで互いの claim が相手側で約1秒後ろに見えても、
+        // 時計ずれ補正の偏りで互いの claim が相手側で約1秒後ろに見えても（同着窓3秒）、
         // 同着扱い（peer_id順）で退出するのは1人だけ。
         let mut seated: Vec<(PeerId, u64)> = (0..7)
-            .map(|i| (format!("p-{i}"), 1_000 + i as u64 * 2_000))
+            .map(|i| (format!("p-{i}"), 1_000 + i as u64 * 4_000))
             .collect();
         seated.push(("p-b".into(), 100_900));
         assert!(!should_self_evict("p-a", 100_000, &seated));
@@ -1425,13 +1430,13 @@ mod tests {
         assert!(should_self_evict("p-b", 100_000, &seated));
         // 旧クライアント（joined_at_ms=0）は先行者扱いで追い出されない。
         let mut others: Vec<(PeerId, u64)> = (0..7)
-            .map(|i| (format!("p-{i}"), 1_000 + i as u64))
+            .map(|i| (format!("p-{i}"), 100_000 + i as u64 * 4_000))
             .collect();
-        others.push(("p-new".into(), 2_000));
+        others.push(("p-new".into(), 200_000));
         assert!(!should_self_evict("p-old", 0, &others));
         assert!(should_self_evict(
             "p-new",
-            2_000,
+            200_000,
             &others[..7]
                 .iter()
                 .cloned()

@@ -20,7 +20,7 @@ iPad（と iPhone）向けの SwiftUI シェル。通話ロジックは共通の
 
 ## ⚠️ 未署名IPAは通常のiPadに入りません
 
-CI / `build-ipa.sh` が作る `kotori-call-v1.0.0-beta.18-ios.ipa` は**未署名**です。
+CI / `build-ipa.sh` が作る `kotori-call-v1.0.0-beta.19-ios.ipa` は**未署名**です。
 Apple の仕組み上、未署名のアプリは通常の iPad / iPhone にはインストールできません
 （ファイルを渡しても入らない）。実機で使うには次のどちらかが必要です。
 
@@ -32,7 +32,7 @@ Apple の仕組み上、未署名のアプリは通常の iPad / iPhone には�
       「Install AltStore」→自分のiPadを選び、Apple IDでサインインする
       （Apple IDのパスワードはAltServerだけに入力する。誰にも送らない）
    3. iPad側で「設定 → 一般 → VPNとデバイス管理」から自分のApple IDを信頼する
-   4. 未署名IPA（`kotori-call-v1.0.0-beta.18-ios.ipa`）をiPadへ渡し、
+   4. 未署名IPA（`kotori-call-v1.0.0-beta.19-ios.ipa`）をiPadへ渡し、
       AltStoreアプリの「My Apps → ＋」から選ぶと署名されて入る
    5. 無料Apple IDでは署名が**7日で切れる**。切れる前に、同じWi-Fiで
       AltServerが動いているPCとつないで AltStore から「Refresh All」する
@@ -48,7 +48,7 @@ Apple の仕組み上、未署名のアプリは通常の iPad / iPhone には�
 ```sh
 # Rust（rustup）+ Xcode が入った Mac で
 bash ios/build-ipa.sh
-# → ios/build/kotori-call-v1.0.0-beta.18-ios.ipa
+# → ios/build/kotori-call-v1.0.0-beta.19-ios.ipa
 ```
 
 スクリプトの中身:
@@ -60,13 +60,13 @@ bash ios/build-ipa.sh
 
 バージョン表記: Apple の仕様で iOS の表示バージョン
 （`CFBundleShortVersionString`）には数字とピリオドしか入れられず、
-`-beta.18` は付けられない。そのため `build-ipa.sh` が数値部を
+`-beta.19` は付けられない。そのため `build-ipa.sh` が数値部を
 表示バージョン（`1.0.0`）、beta の番号をビルド番号（`13`）へ振り分ける。
-iPad の設定アプリで「1.0.0 (18)」と見えたら v1.0.0-beta.18 のこと。
-アプリ画面の見出しには v1.0.0-beta.18 とそのまま出る。
+iPad の設定アプリで「1.0.0 (19)」と見えたら v1.0.0-beta.19 のこと。
+アプリ画面の見出しには v1.0.0-beta.19 とそのまま出る。
 
 GitHub Actions 用に `.github/workflows/build-ios.yml`（macos-latest ランナー）があり、
-Artifact `kotori-call-v1.0.0-beta.18-ios` としてアップロードする。
+Artifact `kotori-call-v1.0.0-beta.19-ios` としてアップロードする。
 macOS arm64 ランナーは混雑時に待ちが長く、まれに Runner を取得できず
 失敗することがある。その場合はコードの問題ではないので、再実行する。
 

@@ -347,7 +347,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.18"
+            text = "🐦 Kotori Call v1.0.0-beta.19"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -1951,7 +1951,7 @@ class MainActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQ_CAPTURE) return
         shareConsentPending = false
-        if (resultCode == RESULT_OK && data != null && joined && !leaving) {
+        if (resultCode == RESULT_OK && data != null && joined && !leaving && NativeBridge.isJoined()) {
             // 許可が下りたら前回の共有エラー表示は消す。
             clearLocalMessage(MSG_SHARE)
             // 同意結果は前面サービスへ渡し、サービス側で VirtualDisplay を作る。
@@ -2020,7 +2020,11 @@ class MainActivity : Activity() {
                     checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
                     PackageManager.PERMISSION_GRANTED
                 ) {
-                    toast("通知が許可されていないため、通話中の通知は表示されません")
+                    showLocalMessage(
+                        MSG_NOTIFY,
+                        "⚠ 通知が許可されていないため、通話中の通知は表示されません。ここをタップして設定 > 権限 > 通知 を許可してね",
+                        opensSettings = true
+                    )
                 }
                 if (create) {
                     createRoom()
@@ -2553,6 +2557,7 @@ class MainActivity : Activity() {
         private const val MSG_BLUETOOTH = "bluetooth"
         private const val MSG_AUDIO_ROUTE = "audio-route"
         private const val MSG_MIC = "mic"
+        private const val MSG_NOTIFY = "notify"
         private const val MSG_PLAYBACK = "playback"
         private const val MSG_JOIN = "join"
         private const val MSG_NAME = "name"

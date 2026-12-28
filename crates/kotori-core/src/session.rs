@@ -82,8 +82,8 @@ pub struct CallSession {
 
 /// チャット受信のバースト上限（通）。短い連投（リアクション連打等）は
 /// そのまま表示し、それ以上は回復待ちにする。
-/// 満員待機（pending）の上限。輸送側が渡す着席7人＋待機24人まで。
-const MAX_PENDING_PEERS: usize = 24;
+/// 満員待機（pending）の上限。輸送側が渡す着席7人＋待機25人まで。
+const MAX_PENDING_PEERS: usize = 25;
 const CHAT_BURST: u64 = 8;
 /// トークン1通分の回復時間。
 const CHAT_REFILL: std::time::Duration = std::time::Duration::from_millis(400);

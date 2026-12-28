@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.18 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.19 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -71,7 +71,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.18</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.19</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -107,6 +107,7 @@
     </div>
     <p class="small">キーボードの M キーでもミュートを切り替えられるよ</p>
     <p class="small" id="shareNote"></p>
+    <div id="selfPreviewWrap" class="hidden"><p class="small">自分の共有プレビュー（相手にはこう見えてるよ）</p><video id="selfPreview" muted autoplay playsinline style="max-height:220px"></video></div>
     <p id="peerNotice" aria-live="polite"></p>
     <h2>参加者</h2>
     <ul id="peers"></ul>
@@ -640,9 +641,9 @@ class MqttSignaling{
     // 送信者ID検証: トピックとペイロードの一致
     if(!p.peer||p.peer.peer_id!==peerId)return;
     const now=Math.floor(Date.now()/1000);
-    if(retain&&now-p.ts>90)return;
-    // 未来tsは捨てない（時計が5分超進んだ端末が見えなくなるため）。
-    // claim時刻は下の補正で自分の時計の枠へ写す。
+    if(retain&&(typeof p.ts!=="number"||p.ts>now+60||now-p.ts>90))return;
+    // retainedの未来ts（時計が進んだ端末の異常終了の残り）は幽霊として
+    // 席を塞ぐので捨てる。実在者なら非retained heartbeatが数秒で届く。
     // 書式文字だけ等で空になった名前は「テスト」として扱う
     // （相手自体を無視して通話・チャットまで落とさない）
     const name=sanitizeDisplayName(p.peer.display_name)||"テスト";
@@ -662,7 +663,7 @@ class MqttSignaling{
     }
     if(joinedAt>Date.now()+300000)joinedAt=Date.now();
     const known=this.peers.get(peerId);
-    if(!known&&this.peers.size>=32)return;
+    if(!known&&this.peers.size>=64)return;
     // 表示名は初回 presence で確定させる（途中で変えて別人になりすませない）
     const fixedName=known?known.info.display_name:name;
     const peer={peer_id:peerId,display_name:fixedName,muted:!!p.peer.muted,sharing:!!p.peer.sharing};
@@ -670,6 +671,7 @@ class MqttSignaling{
     // チャット受信: peer ごとに seq で重複を弾く。初回 presence は
     // 基準 seq の記録だけで表示しない（入室前から retained に残って
     // いた古い文を再表示しないため）。以降 seq が進んだ分だけ表示。
+    if(this.joined)this.syncNotified(); // 新規着席者をチャット表示前に確定
     var chats=parseChatsField(p);
     var maxSeq=chats.length?chats[chats.length-1].seq:0;
     if(!this.chatSeen.has(peerId)){
@@ -687,8 +689,8 @@ class MqttSignaling{
         seenSeq=chat.seq;
         this.chatSeen.set(peerId,seenSeq);
         if(!chat.text)continue;
-        if(this.joined){
-          // 受信レート制限: 同じ相手から400ms未満の連投は落とさず
+        if(this.joined&&this.notified.has(peerId)){
+          // 受信レート制限（待機・降格相手のチャットは表示しない）: 同じ相手から400ms未満の連投は落とさず
           // 遅延キューへ回し、400ms間隔で表示する。キューに同じ相手の
           // 分が残っている間は順番が入れ替わらないよう必ずキューへ。
           var nowMs=Date.now();
@@ -726,9 +728,20 @@ class MqttSignaling{
       this.pending.push({from,payload:env.payload,at:Date.now()});
   }
   // 着席7人（claim順先頭）と通知済み集合を突き合わせ、昇格・降格を通知する。
+  myRank(others){
+    var self=this;
+    return others.filter(function(e){
+      return e[1]<self.joinedAtMs-3000||
+        (Math.abs(e[1]-self.joinedAtMs)<=3000&&e[0]<self.myId);
+    }).length;
+  }
   syncNotified(){
     if(!this.joined)return;
-    var seated=this.freshOthers().slice(0,MAX_PEERS-1).map(function(e){return e[0];});
+    var others=this.freshOthers();
+    // 自分が9人目（着席8人が自分より先）なら誰とも接続しない。
+    // shouldEvictの猶予中に着席者と音声・画面が通るのを防ぐ。
+    var seated=this.myRank(others)>=MAX_PEERS?[]:
+      others.slice(0,MAX_PEERS-1).map(function(e){return e[0];});
     var seatedSet=new Set(seated);
     var self=this;
     this.notified.forEach(function(id){
@@ -763,7 +776,9 @@ class MqttSignaling{
   waitingNames(){
     if(!this.joined)return [];
     var self=this;
-    return this.freshOthers().slice(MAX_PEERS-1).map(function(e){
+    var others=this.freshOthers();
+    if(this.myRank(others)>=MAX_PEERS)return ["自分"];
+    return others.slice(MAX_PEERS-1).map(function(e){
       var entry=self.peers.get(e[0]);
       return entry?entry.info.display_name:"相手";
     });
@@ -774,13 +789,13 @@ class MqttSignaling{
       .map(e=>[e.info.peer_id,e.joinedAtMs])
       .sort(function(a,b){var d=a[1]-b[1];
         // 時計ずれ補正の偏り（秒精度ts＋遅延）で同時claimが両方残らないよう
-        // 1秒以内は同着としてpeer_idで順位を決める（ネイティブ版と同じ）
-        if(Math.abs(d)<=1000)return a[0]<b[0]?-1:1;
+        // 3秒以内は同着としてpeer_idで順位を決める（ネイティブ版と同じ）
+        if(Math.abs(d)<=3000)return a[0]<b[0]?-1:1;
         return d;});
   }
   shouldEvict(others){
     if(others.length<MAX_PEERS)return false;
-    const rank=others.filter(([id,j])=>j<this.joinedAtMs-1000||(Math.abs(j-this.joinedAtMs)<=1000&&id<this.myId)).length;
+    const rank=others.filter(([id,j])=>j<this.joinedAtMs-3000||(Math.abs(j-this.joinedAtMs)<=3000&&id<this.myId)).length;
     return rank>=MAX_PEERS;
   }
   tick(){
@@ -1220,8 +1235,8 @@ function sendChatText(text){
   }
   // 相手がまだいない時は送信せず、入力を残して案内する（ネイティブと統一。
   // 送信済み表示だけ残って誰にも届かないのを防ぐ）。参加者数は
-  // presence 側（sig.peers）で見る（PC作成待ちの相手も数える）。
-  var participantCount=(state.sig.peers?state.sig.peers.size:state.peers.size);
+  // 着席者（sig.notified）で見る（待機・残像だけでは届かないため）。
+  var participantCount=(state.sig.notified?state.sig.notified.size:state.peers.size);
   if(participantCount===0){
     notice("相手がまだいないので届かないよ");
     return false;
@@ -1366,7 +1381,7 @@ function checkIceWatchdog(peer){
       if(state.peers.get(peer.info.peer_id)!==peer||!state.sig)return;
       if(ok&&peer.pc.signalingState==="stable"){
         peer.restartAttempts++; peer.lastRestartAt=Date.now();
-        offerTo(peer,false);
+        offerTo(peer,st==="failed"||st==="disconnected");
       }else{
         peer.restartAttempts++; peer.lastRestartAt=Date.now();
         recreatePeerConnection(peer);
@@ -2412,6 +2427,8 @@ $("share").onclick=async()=>{
   }
   finishStarting();
   state.sharing=true;
+  var pv=$("selfPreview"),pvw=$("selfPreviewWrap");
+  if(pv&&pvw){try{pv.srcObject=stream;pvw.classList.remove("hidden");}catch(e){}}
   sig.setSharing(true);
   if(sendable.length<targets.length)
     notice("一部の相手には画面を送れないみたい（接続を作り直すと直ることがあるよ）");
@@ -2424,6 +2441,9 @@ function stopShare(expectedTrack){
   if(expectedTrack&&state.screenTrack!==expectedTrack)return;
   if(state.screenStream)state.screenStream.getTracks().forEach(t=>t.stop());
   state.screenStream=null; state.screenTrack=null; state.sharing=false;
+  var pv=$("selfPreview"),pvw=$("selfPreviewWrap");
+  if(pv){try{pv.srcObject=null;}catch(e){}}
+  if(pvw)pvw.classList.add("hidden");
   // replaceTrack(null) にすると SSRC 宣言が消え、再共有がネイティブ版へ
   // 届かなくなる。ダミートラックへ戻して宣言を保つ。
   for(const p of state.peers.values()){

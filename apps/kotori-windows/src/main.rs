@@ -1478,13 +1478,15 @@ fn spawn_call_thread(
                                         }
                                     }
                                     other => {
+                                        // 退出直後（handle無し）の送信で
+                                        // 「退出しました」表示を上書きしない。
                                         if let Some(text) = other {
                                             let _ = event_tx.send(UiEvent::ChatFailed(text, restore));
+                                            let _ = event_tx.send(UiEvent::Status(
+                                                "チャットを送れませんでした（部屋に入ってから送ってね）"
+                                                    .into(),
+                                            ));
                                         }
-                                        let _ = event_tx.send(UiEvent::Status(
-                                            "チャットを送れませんでした（部屋に入ってから送ってね）"
-                                                .into(),
-                                        ));
                                     }
                                 }
                             }

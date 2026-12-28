@@ -13,7 +13,7 @@ object NativeBridge {
         System.loadLibrary("kotori_android")
     }
 
-    /** JNI疎通確認用。例: "kotori-core 1.0.0-beta.18" */
+    /** JNI疎通確認用。例: "kotori-core 1.0.0-beta.19" */
     external fun version(): String?
 
     /** 「部屋を作る」用のランダムなルームコード（紛らわしい文字なし・6文字）。 */

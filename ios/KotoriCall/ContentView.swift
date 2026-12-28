@@ -63,6 +63,13 @@ struct ContentView: View {
                 zoomBaseOffset = .zero
             }
         }
+        .onChange(of: model.videoEpoch) { _ in
+            // 共有者が変わったらズームは等倍へ戻す（次の共有へ持ち越さない）。
+            zoomScale = 1
+            zoomBaseScale = 1
+            zoomOffset = .zero
+            zoomBaseOffset = .zero
+        }
         .onChange(of: scenePhase) { newPhase in
             // 設定アプリでマイクを許可して戻ったら案内を消す。
             if newPhase == .active {
@@ -75,7 +82,7 @@ struct ContentView: View {
 
     private var header: some View {
         VStack(spacing: 4) {
-            Text("🐦 Kotori Call v1.0.0-beta.18")
+            Text("🐦 Kotori Call v1.0.0-beta.19")
                 .font(.largeTitle.bold())
             Text("友達と話すための、小さな通話アプリ")
                 .font(.subheadline)

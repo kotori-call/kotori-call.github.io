@@ -37,6 +37,8 @@ final class CallViewModel: ObservableObject {
     @Published private(set) var remoteImage: UIImage?
     /// NO INPUT SIGNAL 表示の要否（Rust 側判定。未共有時は false）。
     @Published private(set) var showNoInput = false
+    /// 画面スロットの持ち主が変わるたびに増える（ズームリセット用）。
+    @Published private(set) var videoEpoch: UInt64 = 0
     /// お知らせ・エラー表示。古い文が残らないよう自動で消える
     /// （成功系は4秒、その他は10秒。マイク拒否の案内ボタンは別管理）。
     @Published var message: String? {
@@ -689,6 +691,7 @@ final class CallViewModel: ObservableObject {
         let epoch = NativeBridge.videoEpoch
         if epoch != lastVideoEpoch {
             lastVideoEpoch = epoch
+            videoEpoch = epoch
             remoteImage = nil
         }
         // NO INPUT SIGNAL の要否は Rust 側判定（共有中・静止画面では

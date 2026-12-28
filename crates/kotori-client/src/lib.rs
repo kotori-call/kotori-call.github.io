@@ -562,6 +562,7 @@ async fn run_actor(
     let mut attempt: u32 = 0;
     let mut ever_joined = false;
     let mut room_full_since: Option<Instant> = None;
+    let mut last_joined_at: Option<Instant> = None;
     let mut terminal_reason: Option<String> = None;
     // 再接続中・入室確定前に送られたチャット（入室後にまとめて送る）。
     let mut pending_chats: VecDeque<String> = VecDeque::new();
@@ -683,7 +684,16 @@ async fn run_actor(
                     if let ServerMessage::Joined { peer_id, peers: existing, .. } = &msg {
                         attempt = 0;
                         ever_joined = true;
-                        room_full_since = None;
+                        // 入室直後に満員で追い出される繰り返しでは
+                        // room_full タイマーを消さない（無限入退室防止）。
+                        // 前回入室から安定して150秒以上経っていたら消す。
+                        if last_joined_at
+                            .map(|t| t.elapsed() >= Duration::from_secs(150))
+                            .unwrap_or(true)
+                        {
+                            room_full_since = None;
+                        }
+                        last_joined_at = Some(Instant::now());
                         // UIへは着席分（claim順の先頭7人）だけ渡す。
                         // 溢れ分は session の pending に入り、昇格時に
                         // PeerJoined として通知される。
