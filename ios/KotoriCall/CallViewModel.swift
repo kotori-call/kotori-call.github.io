@@ -12,6 +12,8 @@ struct ChatMessage: Identifiable {
     var timeText: String {
         let f = DateFormatter()
         f.dateFormat = "HH:mm"
+        // 他プラットフォーム（JST固定）と揃える
+        f.timeZone = TimeZone(identifier: "Asia/Tokyo")
         return f.string(from: time)
     }
 }
@@ -607,9 +609,10 @@ final class CallViewModel: ObservableObject {
             } else { range = connectedRange ?? connectingRange }
             guard let range else { continue }
             var name = String(line[..<range.lowerBound])
-            if name.hasPrefix("🟢 ") { name = String(name.dropFirst(2)) }
-            if name.hasSuffix("・🎙話してます") {
-                name = String(name.dropLast("・🎙話してます".count))
+            // 発話マーカーは接頭辞と接尾辞の両方がある時だけ剥がす
+            // （「🟢 」で始まる表示名を非発話時に削らないため）
+            if name.hasPrefix("🟢 ") && name.hasSuffix("・🎙話してます") {
+                name = String(name.dropFirst(2).dropLast("・🎙話してます".count))
             }
             if !name.isEmpty {
                 peers.append((name: name, connected: connectedRange != nil && (connectingRange == nil || connectedRange!.lowerBound > connectingRange!.lowerBound)))

@@ -770,7 +770,10 @@ async fn run_mqtt(
                 .iter()
                 .filter_map(|(id, _)| peers.get(id).map(|e| e.info.clone()))
                 .collect();
-            existing.truncate(MAX_PEERS_PER_ROOM - 1);
+            // core の着席7人＋pending8人まで渡す。7人で切ると
+            // 切り捨てた相手は known 扱いのまま二度と PeerJoined が
+            // 出ず、席が空いても昇格できない。
+            existing.truncate(MAX_PEERS_PER_ROOM * 2 - 1);
             if !emit_critical(
                 &in_tx,
                 ServerMessage::Joined {

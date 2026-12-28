@@ -345,7 +345,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.14"
+            text = "🐦 Kotori Call v1.0.0-beta.15"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -954,9 +954,14 @@ class MainActivity : Activity() {
             // 名前自体に「・接続済」が入っても消えないよう最後の出現を使う
             val index = maxOf(connectedIndex, connectingIndex)
             if (index < 0) continue
-            val name = line.substring(0, index)
-                .removePrefix("🟢 ")
-                .removeSuffix("・🎙話してます")
+            // 発話マーカーは接頭辞と接尾辞の両方がある時だけ剥がす
+            // （「🟢 」で始まる表示名を非発話時に削らないため）
+            val rawName = line.substring(0, index)
+            val name = if (rawName.startsWith("🟢 ") && rawName.endsWith("・🎙話してます")) {
+                rawName.removePrefix("🟢 ").removeSuffix("・🎙話してます")
+            } else {
+                rawName
+            }
             if (name.isNotEmpty()) {
                 peers.add(name to (connectedIndex > connectingIndex))
             }

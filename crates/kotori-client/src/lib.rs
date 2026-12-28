@@ -20,6 +20,7 @@ use kotori_core::session::{CallSession, OfferRule, SessionAction};
 use kotori_core::{DeviceTier, ScreenShareProfile, SpeakingDetector};
 use kotori_protocol::{
     validate_chat_text, ClientMessage, PeerId, PeerInfo, ServerMessage, SignalPayload,
+    MAX_PEERS_PER_ROOM,
 };
 use media::{FramePacer, H264Depacketizer, H264Encoder, OpusDecoder, OpusEncoder};
 use tokio::sync::{mpsc, oneshot};
@@ -683,12 +684,20 @@ async fn run_actor(
                         attempt = 0;
                         ever_joined = true;
                         room_full_since = None;
+                        // UIへは着席分（claim順の先頭7人）だけ渡す。
+                        // 溢れ分は session の pending に入り、昇格時に
+                        // PeerJoined として通知される。
+                        let seated: Vec<PeerInfo> = existing
+                            .iter()
+                            .take(MAX_PEERS_PER_ROOM - 1)
+                            .cloned()
+                            .collect();
                         if let Some(tx) = joined_tx.take() {
-                            let _ = tx.send(Ok((peer_id.clone(), existing.clone())));
+                            let _ = tx.send(Ok((peer_id.clone(), seated.clone())));
                         }
                         let _ = events.try_send(CallEvent::Joined {
                             peer_id: peer_id.clone(),
-                            peers: existing.clone(),
+                            peers: seated,
                         });
                         // 再入室時はミュート/共有状態を相手へ伝え直す。
                         if muted {

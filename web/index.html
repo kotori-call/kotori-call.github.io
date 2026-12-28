@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.14 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.15 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -71,7 +71,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.14</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.15</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -554,13 +554,19 @@ class MqttSignaling{
   }
   dropQueuedChats(peerId){
     if(!this.chatQueue.length)return;
-    this.chatQueue=this.chatQueue.filter(c=>c.peerId!==peerId);
+    // state側と配列参照を共有しているので再代入せずin-placeで除く
+    // （再代入すると再接続時に古い配列が渡り、溜まった分が消える）
+    for(var i=this.chatQueue.length-1;i>=0;i--){
+      if(this.chatQueue[i].peerId===peerId)this.chatQueue.splice(i,1);
+    }
     // 先頭が消えたら待ち時間を数え直す
     if(this.chatQueueTimer){clearTimeout(this.chatQueueTimer);this.chatQueueTimer=null;}
     this.pumpChatQueue();
   }
   queueChat(peerId,name,text){
-    if(this.chatQueue.length>=20)this.chatQueue.shift(); // 上限20、古い分から落とす
+    // 上限はpendingChats上限50以上にする（入室時に一括投入される
+    // 復元分が上限20で静かに落ちないように）
+    if(this.chatQueue.length>=64)this.chatQueue.shift();
     this.chatQueue.push({peerId:peerId,name:name,text:text});
     this.pumpChatQueue();
   }
@@ -605,7 +611,9 @@ class MqttSignaling{
       this.pruneChatSeen();
       this.dropQueuedChats(peerId);
       this.pending=this.pending.filter(p=>p.from!==peerId);
-      this.pendingChats=this.pendingChats.filter(c=>c.peerId!==peerId);
+      for(var i=this.pendingChats.length-1;i>=0;i--){
+        if(this.pendingChats[i].peerId===peerId)this.pendingChats.splice(i,1);
+      }
       return;
     }
     let p; try{p=JSON.parse(dec.decode(payload));}catch(e){return;}
@@ -751,7 +759,9 @@ class MqttSignaling{
         this.pruneChatSeen();
         this.dropQueuedChats(id);
         this.pending=this.pending.filter(p=>p.from!==id);
-        this.pendingChats=this.pendingChats.filter(c=>c.peerId!==id);
+        for(var j=this.pendingChats.length-1;j>=0;j--){
+          if(this.pendingChats[j].peerId===id)this.pendingChats.splice(j,1);
+        }
         if(this.joined)this.h.onPeerLeft(id);
       }
     }
@@ -1073,8 +1083,18 @@ function appendChatMessage(name,text,own){
   var timeEl=document.createElement("span");
   timeEl.className="chatTime";
   var now=new Date();
-  timeEl.textContent=String(now.getHours()).padStart(2,"0")
-    +":"+String(now.getMinutes()).padStart(2,"0");
+  // 他プラットフォーム（JST固定）と揃える。古いChromeでIntlの
+  // timeZone指定が使えない場合は端末時刻にフォールバック。
+  var hh=now.getHours(),mm=now.getMinutes();
+  try{
+    var parts=new Intl.DateTimeFormat("ja-JP",{timeZone:"Asia/Tokyo",hour:"2-digit",minute:"2-digit",hour12:false}).formatToParts(now);
+    for(var k=0;k<parts.length;k++){
+      if(parts[k].type==="hour")hh=parseInt(parts[k].value,10)%24;
+      if(parts[k].type==="minute")mm=parseInt(parts[k].value,10);
+    }
+  }catch(e){}
+  timeEl.textContent=String(hh).padStart(2,"0")
+    +":"+String(mm).padStart(2,"0");
   li.appendChild(timeEl);
   var nearBottom=log.scrollHeight-log.scrollTop-log.clientHeight<60;
   log.appendChild(li);
