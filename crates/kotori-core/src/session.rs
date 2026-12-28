@@ -62,9 +62,16 @@ pub struct CallSession {
     /// 満員で受け付けられなかった相手（席が空いたら昇格させる）。
     /// 同時入室競合で後着が退出した後、先着を永久に無視しないため。
     /// bool は「後から入った自分が offer する相手か」（Joined 溢れ分）。
-    pending_peers: BTreeMap<PeerId, (PeerInfo, bool)>,
+    /// 挿入順（Joined 溢れ分は claim 順、PeerJoined 溢れ分は到着順）を
+    /// 保ち、昇格は先頭から。BTreeMap だと peer_id 順に昇格してしまい、
+    /// claim 最古の待機者より後着が先に席に着く。
+    pending_peers: Vec<(PeerId, PeerInfo, bool)>,
     /// pending 中に届いた signal（昇格時に流す。上限付き）。
     pending_signals: Vec<(PeerId, SignalPayload)>,
+    /// pending 中に届いたチャット（昇格時に流す。1人5件・全体32件）。
+    /// 輸送側は seq を進めて発行済み扱いにするため、ここで捨てると
+    /// 待機者が席に着く前に送った文が復元不能に消える。
+    pending_chats: Vec<(PeerId, String, String)>,
     muted: bool,
     sharing: bool,
     offer_rule: OfferRule,
@@ -75,6 +82,8 @@ pub struct CallSession {
 
 /// チャット受信のバースト上限（通）。短い連投（リアクション連打等）は
 /// そのまま表示し、それ以上は回復待ちにする。
+/// 満員待機（pending）の上限。輸送側が渡す着席7人＋待機24人まで。
+const MAX_PENDING_PEERS: usize = 24;
 const CHAT_BURST: u64 = 8;
 /// トークン1通分の回復時間。
 const CHAT_REFILL: std::time::Duration = std::time::Duration::from_millis(400);
@@ -203,10 +212,51 @@ impl CallSession {
         self.peers.clear();
         self.pending_peers.clear();
         self.pending_signals.clear();
+        self.pending_chats.clear();
         self.chat_buckets.clear();
         self.muted = false;
         self.sharing = false;
         ClientMessage::Leave
+    }
+
+    fn pending_contains(&self, peer_id: &PeerId) -> bool {
+        self.pending_peers.iter().any(|(id, _, _)| id == peer_id)
+    }
+
+    fn pending_remove(&mut self, peer_id: &PeerId) {
+        self.pending_peers.retain(|(id, _, _)| id != peer_id);
+    }
+
+    /// チャット本文・名前を検証し、レート制限を通ったら表示アクションを返す。
+    fn accept_chat(
+        &mut self,
+        peer_id: PeerId,
+        display_name: String,
+        text: String,
+    ) -> Option<SessionAction> {
+        // 検証を通った分だけトークンバケットで制限する
+        // （不正な本文・名前で正規の発言枠を消費させない）。
+        match (
+            validate_display_name(&display_name),
+            validate_chat_text(&text),
+        ) {
+            (Ok(display_name), Some(text)) => {
+                let now = std::time::Instant::now();
+                let bucket = self
+                    .chat_buckets
+                    .entry(peer_id.clone())
+                    .or_insert_with(|| ChatBucket::new(now));
+                if !bucket.try_take(now) {
+                    return None;
+                }
+                Some(SessionAction::ChatReceived {
+                    peer_id,
+                    display_name,
+                    text,
+                })
+            }
+            _ => None,
+        }
     }
 
     /// サーバーからのメッセージを処理し、次にやることを返す。
@@ -222,6 +272,7 @@ impl CallSession {
                 self.peers.clear();
                 self.pending_peers.clear();
                 self.pending_signals.clear();
+                self.pending_chats.clear();
                 self.chat_buckets.clear();
                 // 既定は後から入った自分が先行ピア全員へ offer。
                 // SmallerPeerId では ID の小さい側だけが offer する。
@@ -232,15 +283,14 @@ impl CallSession {
                     // 自分を含めて MAX_PEERS_PER_ROOM 人まで。
                     if Some(&peer.peer_id) == self.self_id.as_ref()
                         || self.peers.contains_key(&peer.peer_id)
-                        || self.pending_peers.contains_key(&peer.peer_id)
+                        || self.pending_contains(&peer.peer_id)
                     {
                         continue;
                     }
                     if self.peers.len() >= MAX_PEERS_PER_ROOM.saturating_sub(1) {
                         // 溢れ分は捨てず pending へ（席が空いたら昇格）。
-                        if self.pending_peers.len() < MAX_PEERS_PER_ROOM {
-                            self.pending_peers
-                                .insert(peer.peer_id.clone(), (peer, true));
+                        if self.pending_peers.len() < MAX_PENDING_PEERS {
+                            self.pending_peers.push((peer.peer_id.clone(), peer, true));
                         }
                         continue;
                     }
@@ -262,13 +312,14 @@ impl CallSession {
                 if self.peers.len() >= MAX_PEERS_PER_ROOM.saturating_sub(1) {
                     // 満員でも捨てない。同時入室競合で後着が退出すれば
                     // 席が空くので、その時に昇格させる（上限は守る）。
-                    if self.pending_peers.len() < MAX_PEERS_PER_ROOM {
-                        self.pending_peers
-                            .insert(peer.peer_id.clone(), (peer, false));
+                    if !self.pending_contains(&peer.peer_id)
+                        && self.pending_peers.len() < MAX_PENDING_PEERS
+                    {
+                        self.pending_peers.push((peer.peer_id.clone(), peer, false));
                     }
                     return Vec::new();
                 }
-                self.pending_peers.remove(&peer.peer_id);
+                self.pending_remove(&peer.peer_id);
                 self.peers.insert(peer.peer_id.clone(), peer.clone());
                 // 既定は offer が相手（後から入った側）から来るので待つ。
                 // SmallerPeerId では自分の ID が小さい時だけ自分が offer する。
@@ -289,18 +340,19 @@ impl CallSession {
                 // レート制限の記録も消す（入退室の繰り返しで際限なく
                 // 溜まらない。再入室した相手の最初の発言も落とさない）。
                 self.chat_buckets.remove(&peer_id);
-                self.pending_peers.remove(&peer_id);
+                self.pending_remove(&peer_id);
                 self.pending_signals.retain(|(from, _)| from != &peer_id);
+                self.pending_chats.retain(|(from, _, _)| from != &peer_id);
                 if self.peers.remove(&peer_id).is_none() {
                     return Vec::new();
                 }
                 let mut actions = vec![SessionAction::ClosePeer { peer_id }];
                 // 席が空いたら pending を昇格させる。
                 while self.peers.len() < MAX_PEERS_PER_ROOM.saturating_sub(1) {
-                    let Some((id, (peer, offer_as_later_joiner))) = self.pending_peers.pop_first()
-                    else {
+                    if self.pending_peers.is_empty() {
                         break;
-                    };
+                    }
+                    let (id, peer, offer_as_later_joiner) = self.pending_peers.remove(0);
                     self.peers.insert(id.clone(), peer.clone());
                     actions.push(SessionAction::PeerJoined { peer });
                     let offer = match self.offer_rule {
@@ -319,13 +371,26 @@ impl CallSession {
                         }
                     }
                     self.pending_signals = rest;
+                    // 待機中に届いたチャットも昇格時に流す（検証・
+                    // レート制限は受信時と同じ経路を通す）。
+                    let mut rest_chats = Vec::new();
+                    for (from, display_name, text) in std::mem::take(&mut self.pending_chats) {
+                        if from == id {
+                            if let Some(action) = self.accept_chat(from, display_name, text) {
+                                actions.push(action);
+                            }
+                        } else {
+                            rest_chats.push((from, display_name, text));
+                        }
+                    }
+                    self.pending_chats = rest_chats;
                 }
                 actions
             }
             ServerMessage::Signal { from, payload } => {
                 if self.peers.contains_key(&from) {
                     vec![SessionAction::DeliverSignal { from, payload }]
-                } else if self.pending_peers.contains_key(&from)
+                } else if self.pending_contains(&from)
                     && self.pending_signals.len() < 64
                     && self
                         .pending_signals
@@ -353,7 +418,11 @@ impl CallSession {
                     vec![SessionAction::PeerStateChanged { peer: peer.clone() }]
                 }
                 None => {
-                    if let Some((peer, _)) = self.pending_peers.get_mut(&peer_id) {
+                    if let Some((_, peer, _)) = self
+                        .pending_peers
+                        .iter_mut()
+                        .find(|(id, _, _)| id == &peer_id)
+                    {
                         peer.muted = muted;
                         peer.sharing = sharing;
                     }
@@ -370,37 +439,31 @@ impl CallSession {
                 // 自分宛てのエコーは出さない（自分の送信は UI が表示する）。
                 // 入室確定前・参加者一覧にいない相手（満員で弾かれた側や
                 // 部屋コードを知る第三者）のチャットも出さない。
-                if Some(&peer_id) == self.self_id.as_ref()
-                    || !self.is_joined()
-                    || !self.peers.contains_key(&peer_id)
-                {
+                if Some(&peer_id) == self.self_id.as_ref() || !self.is_joined() {
                     return Vec::new();
                 }
-                // 検証を通った分だけトークンバケットで制限する
-                // （不正な本文・名前で正規の発言枠を消費させない）。
-                // バースト8通までは即時表示し、以降は400msで1通分
-                // 回復するまで表示だけ落とす。
-                match (
-                    validate_display_name(&display_name),
-                    validate_chat_text(&text),
-                ) {
-                    (Ok(display_name), Some(text)) => {
-                        let now = std::time::Instant::now();
-                        let bucket = self
-                            .chat_buckets
-                            .entry(peer_id.clone())
-                            .or_insert_with(|| ChatBucket::new(now));
-                        if !bucket.try_take(now) {
-                            return Vec::new();
-                        }
-                        vec![SessionAction::ChatReceived {
-                            peer_id,
-                            display_name,
-                            text,
-                        }]
-                    }
-                    _ => Vec::new(),
+                if self.peers.contains_key(&peer_id) {
+                    return self
+                        .accept_chat(peer_id, display_name, text)
+                        .into_iter()
+                        .collect();
                 }
+                // 満員待機中の相手の文は捨てず保留し、昇格時に流す
+                // （1人5件・全体32件。検証は保留前にも通す）。
+                if self.pending_contains(&peer_id)
+                    && self.pending_chats.len() < 32
+                    && self
+                        .pending_chats
+                        .iter()
+                        .filter(|(from, _, _)| from == &peer_id)
+                        .count()
+                        < 5
+                    && validate_display_name(&display_name).is_ok()
+                    && validate_chat_text(&text).is_some()
+                {
+                    self.pending_chats.push((peer_id, display_name, text));
+                }
+                Vec::new()
             }
             ServerMessage::Error { message, .. } => {
                 vec![SessionAction::ShowError { message }]
@@ -768,5 +831,63 @@ mod tests {
         assert!(!session.is_joined());
         assert_eq!(session.peer_count(), 0);
         assert!(!session.is_muted());
+    }
+
+    #[test]
+    fn pending_promotion_follows_claim_order_not_peer_id() {
+        // 着席7人＋待機2人（claim順は peer-z が先、peer-a が後）。
+        // 席が1つ空いたら peer_id の小さい peer-a でなく peer-z が昇格する。
+        let mut session = CallSession::new();
+        let mut peers: Vec<PeerInfo> = (1..=7)
+            .map(|i| peer(&format!("peer-{i}"), "友達"))
+            .collect();
+        peers.push(peer("peer-z", "待機1"));
+        peers.push(peer("peer-a", "待機2"));
+        session.handle(ServerMessage::Joined {
+            peer_id: "peer-self".to_string(),
+            room: RoomCode::parse("KOTORI").unwrap(),
+            peers,
+        });
+        assert_eq!(session.peer_count(), 7);
+        let actions = session.handle(ServerMessage::PeerLeft {
+            peer_id: "peer-1".to_string(),
+        });
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SessionAction::PeerJoined { peer } if peer.peer_id == "peer-z"
+        )));
+        assert!(!actions.iter().any(|a| matches!(
+            a,
+            SessionAction::PeerJoined { peer } if peer.peer_id == "peer-a"
+        )));
+    }
+
+    #[test]
+    fn pending_peer_chat_is_delivered_on_promotion() {
+        let mut session = CallSession::new();
+        let mut peers: Vec<PeerInfo> = (1..=7)
+            .map(|i| peer(&format!("peer-{i}"), "友達"))
+            .collect();
+        peers.push(peer("peer-wait", "待機"));
+        session.handle(ServerMessage::Joined {
+            peer_id: "peer-self".to_string(),
+            room: RoomCode::parse("KOTORI").unwrap(),
+            peers,
+        });
+        // 待機中の文はその場では出さず、昇格時に出る。
+        assert!(session
+            .handle(ServerMessage::Chat {
+                peer_id: "peer-wait".to_string(),
+                display_name: "待機".to_string(),
+                text: "こんにちは".to_string(),
+            })
+            .is_empty());
+        let actions = session.handle(ServerMessage::PeerLeft {
+            peer_id: "peer-1".to_string(),
+        });
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            SessionAction::ChatReceived { text, .. } if text == "こんにちは"
+        )));
     }
 }

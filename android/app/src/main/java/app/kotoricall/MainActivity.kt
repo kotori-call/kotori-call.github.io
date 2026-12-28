@@ -345,7 +345,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.15"
+            text = "🐦 Kotori Call v1.0.0-beta.16"
             textSize = 26f
             setTextColor(leaf)
         })

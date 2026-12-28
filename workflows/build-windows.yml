@@ -22,7 +22,7 @@ jobs:
         run: cargo build --release -p kotori-windows --features audio,screen
 
       # 配布ファイル名にバージョンを入れる
-      # （例: kotori-call-v1.0.0-beta.15-windows-x64.exe）。
+      # （例: kotori-call-v1.0.0-beta.16-windows-x64.exe）。
       # バージョンは Cargo.toml の workspace version が正。
       - name: Name .exe with version
         shell: pwsh

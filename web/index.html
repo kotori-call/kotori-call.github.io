@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.15 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.16 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -71,7 +71,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.15</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.16</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -376,10 +376,11 @@ class MqttSignaling{
     // 遅延キューと入室前保留も state 側の配列を共有し、再接続で
     // sig が作り直されても消えないようにする（seq は表示前に
     // 確定するので、消えるとその文は二度と表示されない）。
-    this.chatQueue=(initialState&&initialState.chatQueue)||[]; // 400ms間引きキュー（上限20）
+    this.chatQueue=(initialState&&initialState.chatQueue)||[]; // 400ms間引きキュー（上限64）
     this.chatQueueTimer=null;
     this.pendingChats=(initialState&&initialState.pendingChats)||[]; // 入室完了前に届いた分
     this.joinedAtMs=0; this.peers=new Map(); this.pending=[];
+    this.notified=new Set(); // 着席7人としてUIへ通知済みの相手（定員ゲート）
     this.seen=new Set(); this.buf=new Uint8Array(0);
     this.packetId=1; this.connacked=false; this.subacked=false; this.subPacketId=null;
     this.subackTimer=null; this.claimed=false; this.joined=false;
@@ -553,14 +554,8 @@ class MqttSignaling{
     this.pruneChatSeen();
   }
   dropQueuedChats(peerId){
-    if(!this.chatQueue.length)return;
-    // state側と配列参照を共有しているので再代入せずin-placeで除く
-    // （再代入すると再接続時に古い配列が渡り、溜まった分が消える）
-    for(var i=this.chatQueue.length-1;i>=0;i--){
-      if(this.chatQueue[i].peerId===peerId)this.chatQueue.splice(i,1);
-    }
-    // 先頭が消えたら待ち時間を数え直す
-    if(this.chatQueueTimer){clearTimeout(this.chatQueueTimer);this.chatQueueTimer=null;}
+    // 送ってすぐ退出した相手の文（「じゃあね」等）も表示する。
+    // 名前はキューに保持済みで、上限64と400ms間引きで足りる。
     this.pumpChatQueue();
   }
   queueChat(peerId,name,text){
@@ -585,9 +580,6 @@ class MqttSignaling{
         var item=this.chatQueue[i];
         if(seenPeers[item.peerId])continue; // 同じ相手の2通目以降は先頭待ち
         seenPeers[item.peerId]=true;
-        if(!this.peers.has(item.peerId)){
-          this.chatQueue.splice(i,1); progress=true; break;
-        }
         var wait=400-(Date.now()-(this.chatLastAt.get(item.peerId)||0));
         if(wait<=0){
           this.chatQueue.splice(i,1);
@@ -607,13 +599,15 @@ class MqttSignaling{
   onPresence(peerId,payload,retain){
     if(peerId===this.myId||!this.validId(peerId))return;
     if(payload.length===0){
-      if(this.peers.delete(peerId)&&this.joined)this.h.onPeerLeft(peerId);
+      var wasNotified=this.notified.has(peerId);
+      this.peers.delete(peerId);
+      this.notified.delete(peerId);
+      if(wasNotified&&this.joined)this.h.onPeerLeft(peerId);
       this.pruneChatSeen();
       this.dropQueuedChats(peerId);
       this.pending=this.pending.filter(p=>p.from!==peerId);
-      for(var i=this.pendingChats.length-1;i>=0;i--){
-        if(this.pendingChats[i].peerId===peerId)this.pendingChats.splice(i,1);
-      }
+      // 入室前保留のチャットは退出後も表示する（名前保持済み）。
+      this.syncNotified(); // 席が空いたら待機者を昇格
       return;
     }
     let p; try{p=JSON.parse(dec.decode(payload));}catch(e){return;}
@@ -683,12 +677,11 @@ class MqttSignaling{
       }
     }
     if(this.joined){
-      if(!known){
-        this.h.onPeerJoined(peer);
-        const rest=[];
-        for(const s of this.pending){if(s.from===peerId)this.h.onSignal(s.from,s.payload);else rest.push(s);}
-        this.pending=rest;
-      }else if(known.info.muted!==peer.muted||known.info.sharing!==peer.sharing){
+      // 定員ゲート: 着席7人に入った相手だけ通知する（同時claimで
+      // 9人目が来ても接続・表示せず、席が空いたら昇格させる）。
+      this.syncNotified();
+      if(known&&this.notified.has(peerId)&&
+         (known.info.muted!==peer.muted||known.info.sharing!==peer.sharing)){
         this.h.onPeerState(peer);
       }
     }
@@ -699,9 +692,44 @@ class MqttSignaling{
     if(extra.length||to!==this.myId||from===this.myId||!this.validId(from))return;
     let env; try{env=JSON.parse(dec.decode(payload));}catch(e){return;}
     if(env.from!==from||!env.payload)return; // 送信者ID検証
-    if(this.joined&&this.peers.has(from))this.h.onSignal(from,env.payload);
+    if(this.joined&&this.notified.has(from))this.h.onSignal(from,env.payload);
     else if(this.pending.length<64&&this.pending.filter(p=>p.from===from).length<16)
       this.pending.push({from,payload:env.payload,at:Date.now()});
+  }
+  // 着席7人（claim順先頭）と通知済み集合を突き合わせ、昇格・降格を通知する。
+  syncNotified(){
+    if(!this.joined)return;
+    var seated=this.freshOthers().slice(0,MAX_PEERS-1).map(function(e){return e[0];});
+    var seatedSet=new Set(seated);
+    var self=this;
+    this.notified.forEach(function(id){
+      if(!seatedSet.has(id)){
+        self.notified.delete(id);
+        // まだ在室している降格は「退出」でなく「待機中」として伝える
+        self.h.onPeerLeft(id,self.peers.has(id));
+      }
+    });
+    seated.forEach(function(id){
+      if(!self.notified.has(id)){
+        self.notified.add(id);
+        var entry=self.peers.get(id);
+        if(entry)self.h.onPeerJoined(entry.info);
+        var rest=[];
+        for(var i=0;i<self.pending.length;i++){
+          var s=self.pending[i];
+          if(s.from===id)self.h.onSignal(s.from,s.payload);else rest.push(s);
+        }
+        self.pending=rest;
+      }
+    });
+  }
+  waitingNames(){
+    if(!this.joined)return [];
+    var self=this;
+    return this.freshOthers().slice(MAX_PEERS-1).map(function(e){
+      var entry=self.peers.get(e[0]);
+      return entry?entry.info.display_name:"相手";
+    });
   }
   freshOthers(){
     return [...this.peers.values()]
@@ -730,6 +758,7 @@ class MqttSignaling{
       }
       this.joined=true;
       const existing=others.slice(0,MAX_PEERS-1).map(([id])=>this.peers.get(id).info);
+      this.notified=new Set(existing.map(function(info){return info.peer_id;}));
       this.h.onJoined(this.myId,existing);
       // 入室完了の直前に届いたチャットはここで表示する。
       // 一括表示せず遅延キュー経由にして400ms間引きに乗せる
@@ -739,10 +768,11 @@ class MqttSignaling{
       this.pumpChatQueue(); // 再接続前に滞留していた分も再開する
       const rest=[];
       for(const s of this.pending){
-        if(this.peers.has(s.from))this.h.onSignal(s.from,s.payload);else rest.push(s);
+        if(this.notified.has(s.from))this.h.onSignal(s.from,s.payload);else rest.push(s);
       }
       this.pending=rest;
     }
+    if(this.joined)this.syncNotified();
     if(this.joined&&this.shouldEvict(this.freshOthers())){
       if(!this.overSince)this.overSince=now;
       else if(now-this.overSince>=3000){
@@ -755,17 +785,17 @@ class MqttSignaling{
     const now=Date.now();
     for(const [id,e] of this.peers){
       if(now-e.lastSeen>15000){ // heartbeat 3秒の5回分で退出扱い
+        var wasNotified=this.notified.has(id);
         this.peers.delete(id);
+        this.notified.delete(id);
         this.pruneChatSeen();
         this.dropQueuedChats(id);
         this.pending=this.pending.filter(p=>p.from!==id);
-        for(var j=this.pendingChats.length-1;j>=0;j--){
-          if(this.pendingChats[j].peerId===id)this.pendingChats.splice(j,1);
-        }
-        if(this.joined)this.h.onPeerLeft(id);
+        if(wasNotified&&this.joined)this.h.onPeerLeft(id);
       }
     }
     this.pending=this.pending.filter(p=>now-p.at<10000);
+    this.syncNotified(); // 席が空いたら待機者を昇格
   }
   sendSignal(to,payload){
     if(!this.validId(to)||to===this.myId)return;
@@ -1422,6 +1452,13 @@ function renderPeers(){
     updateQualityText(p);
     desired.push(p.li);
   }
+  // 満員で待機中の相手も見えるようにする（誰が待っているか分かる）
+  var waiting=(state.sig&&state.sig.waitingNames)?state.sig.waitingNames():[];
+  if(waiting.length){
+    if(!state.waitingLi)state.waitingLi=document.createElement("li");
+    state.waitingLi.textContent="⏳ 満員のため待機中: "+waiting.join("、");
+    desired.push(state.waitingLi);
+  }
   // 並びが同じ行は触らない（音量スライダー操作を途切れさせない）
   for(let i=0;i<desired.length;i++){
     if(ul.children[i]!==desired[i])
@@ -1832,6 +1869,8 @@ async function flushPendingIce(peer){
 }
 async function handleSignalSerial(from,payload){
   var sig=state.sig;
+  // 定員超過で待機中の相手とは接続しない（昇格時に保留signalが流れる）
+  if(sig&&sig.notified&&!sig.notified.has(from))return;
   let peer=state.peers.get(from);
   if(!peer){
     const info=state.sig&&(state.sig.peers.get(from)||{}).info;
@@ -1939,14 +1978,16 @@ async function connect(){
     onPeerJoined:info=>{
       if(gen!==state.connectGen)return;
       notifyPeer(info.display_name+" が入室したよ🐦",true);
+      renderPeers();
       createPeer(info).catch(e=>notice("相手との接続準備に失敗したよ: "+(e&&e.message?e.message:e)));
     },
-    onPeerLeft:id=>{
+    onPeerLeft:(id,waiting)=>{
       if(gen!==state.connectGen)return;
       const p=state.peers.get(id);
       const name=p?p.info.display_name:"相手";
       removePeer(id);
-      notifyPeer(name+" が退出したよ",false);
+      notifyPeer(waiting?name+" は満員のため待機中だよ":name+" が退出したよ",false);
+      renderPeers();
     },
     onPeerState:info=>{
       if(gen!==state.connectGen)return;

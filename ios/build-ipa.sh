@@ -22,7 +22,7 @@ cd "$REPO_ROOT"
 TARGET="aarch64-apple-ios"
 BUILD_DIR="$SCRIPT_DIR/build"
 ARCHIVE_PATH="$BUILD_DIR/KotoriCall.xcarchive"
-# 配布ファイル名にバージョンを入れる（例: kotori-call-v1.0.0-beta.15-ios.ipa）。
+# 配布ファイル名にバージョンを入れる（例: kotori-call-v1.0.0-beta.16-ios.ipa）。
 # バージョンは Cargo.toml の workspace version が正。
 KOTORI_VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n 1)"
 if [ -z "$KOTORI_VERSION" ]; then
@@ -31,11 +31,11 @@ if [ -z "$KOTORI_VERSION" ]; then
 fi
 IPA_PATH="$BUILD_DIR/kotori-call-v${KOTORI_VERSION}-ios.ipa"
 # Apple の CFBundleShortVersionString（MARKETING_VERSION）は
-# 「数字とピリオドだけ・3つの整数」が必須で、-beta.15 のような
+# 「数字とピリオドだけ・3つの整数」が必須で、-beta.16 のような
 # プレリリース表記は入れられない。そこで表示バージョンは数値部
 # （1.0.0）だけにし、beta の番号はビルド番号
 # （CURRENT_PROJECT_VERSION）へ入れる。設定アプリでは
-# 「1.0.0 (15)」＝ v1.0.0-beta.15 と読める。正式版は同じ
+# 「1.0.0 (15)」＝ v1.0.0-beta.16 と読める。正式版は同じ
 # MARKETING_VERSION の beta より大きくなるよう 10000 にする。
 MARKETING_VERSION="${KOTORI_VERSION%%-*}"
 if ! [[ "$MARKETING_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
