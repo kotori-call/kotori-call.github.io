@@ -221,11 +221,10 @@ impl Shared {
         if self.peers.iter().any(|p| p.sharing) {
             self.ever_shared = true;
         }
-        let owner_valid = self.screen_owner.as_ref().is_some_and(|owner| {
-            self.peers
-                .iter()
-                .any(|p| &p.peer_id == owner && p.sharing)
-        });
+        let owner_valid = self
+            .screen_owner
+            .as_ref()
+            .is_some_and(|owner| self.peers.iter().any(|p| &p.peer_id == owner && p.sharing));
         if !owner_valid {
             let next = self
                 .peers
@@ -526,8 +525,17 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                 };
                 shared.push_chat(&display_name, &text, false);
             }
-            // 自分のログは送信時に表示済み（Windows版はこのイベントで表示）。
-            CallEvent::ChatSent(_) => {}
+            CallEvent::ChatSent(text) => {
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
+                let name = if shared.self_name.is_empty() {
+                    "テスト".to_string()
+                } else {
+                    shared.self_name.clone()
+                };
+                shared.push_chat(&name, &text, true);
+            }
             CallEvent::SelfSpeaking(speaking) => {
                 let Some(mut shared) = lock_shared_current(generation) else {
                     break;
@@ -799,31 +807,15 @@ pub unsafe extern "C" fn kotori_send_chat(text: *const c_char) -> bool {
     if text.is_empty() {
         return false;
     }
-    // 世代と自分の表示名を控えてから送る（Android版と統一）。
-    // 未入室なら送らず、送信中に退出・再入室したら新しい部屋へ混ぜない。
-    let (generation, self_name) = {
-        let shared = lock_shared();
-        if !shared.joined {
-            return false;
-        }
-        let name = if shared.self_name.is_empty() {
-            "テスト".to_string()
-        } else {
-            shared.self_name.clone()
-        };
-        (shared.generation, name)
-    };
-    let sent = match lock_call().as_ref() {
+    // 自分の分の表示は ChatSent イベント側で行う（世代チェック付き）。
+    // ここでは未入室チェックと送信結果だけを見る。
+    if !lock_shared().joined {
+        return false;
+    }
+    match lock_call().as_ref() {
         Some(state) => state.handle.send_chat(&text),
         None => false,
-    };
-    if sent {
-        let mut shared = lock_shared();
-        if shared.generation == generation && shared.joined {
-            shared.push_chat(&self_name, &text, true);
-        }
     }
-    sent
 }
 
 /// 未表示のチャットを1件取り出す。JSON 文字列

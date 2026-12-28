@@ -68,9 +68,54 @@ pub struct CallSession {
     muted: bool,
     sharing: bool,
     offer_rule: OfferRule,
-    /// チャット受信レート制限（相手ごとの最終表示時刻）。
+    /// チャット受信レート制限（相手ごとのトークンバケット）。
     /// 細工した参加者の連投で UI が埋まらないようにする。
-    chat_last_at: BTreeMap<PeerId, std::time::Instant>,
+    chat_buckets: BTreeMap<PeerId, ChatBucket>,
+}
+
+/// チャット受信のバースト上限（通）。短い連投（リアクション連打等）は
+/// そのまま表示し、それ以上は回復待ちにする。
+const CHAT_BURST: u64 = 8;
+/// トークン1通分の回復時間。
+const CHAT_REFILL: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// 相手1人分のチャット受信トークンバケット。
+/// 容量 [`CHAT_BURST`] 通、[`CHAT_REFILL`] で1通分回復する。
+/// 残量は「マイクロ秒換算の残り時間」として整数で持つ
+/// （1通 = 400_000、満タン = 3_200_000）。浮動小数点の丸めで
+/// ちょうど400ms経過時に回復し損ねることがない。
+#[derive(Debug)]
+struct ChatBucket {
+    /// 残りトークン量（マイクロ秒換算）。
+    credit_us: u64,
+    updated_at: std::time::Instant,
+}
+
+impl ChatBucket {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            credit_us: CHAT_BURST * CHAT_REFILL.as_micros() as u64,
+            updated_at: now,
+        }
+    }
+
+    /// 経過時間分を回復させてから、1通分あれば消費して true。
+    fn try_take(&mut self, now: std::time::Instant) -> bool {
+        let cost = CHAT_REFILL.as_micros() as u64;
+        let capacity = CHAT_BURST * cost;
+        // 時計が巻き戻ることはないが、duration_since の panic を避ける。
+        let elapsed_us = now
+            .checked_duration_since(self.updated_at)
+            .map(|d| d.as_micros().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        self.credit_us = self.credit_us.saturating_add(elapsed_us).min(capacity);
+        self.updated_at = now;
+        if self.credit_us < cost {
+            return false;
+        }
+        self.credit_us -= cost;
+        true
+    }
 }
 
 impl CallSession {
@@ -158,7 +203,7 @@ impl CallSession {
         self.peers.clear();
         self.pending_peers.clear();
         self.pending_signals.clear();
-        self.chat_last_at.clear();
+        self.chat_buckets.clear();
         self.muted = false;
         self.sharing = false;
         ClientMessage::Leave
@@ -177,7 +222,7 @@ impl CallSession {
                 self.peers.clear();
                 self.pending_peers.clear();
                 self.pending_signals.clear();
-                self.chat_last_at.clear();
+                self.chat_buckets.clear();
                 // 既定は後から入った自分が先行ピア全員へ offer。
                 // SmallerPeerId では ID の小さい側だけが offer する。
                 let mut actions = Vec::new();
@@ -243,7 +288,7 @@ impl CallSession {
             ServerMessage::PeerLeft { peer_id } => {
                 // レート制限の記録も消す（入退室の繰り返しで際限なく
                 // 溜まらない。再入室した相手の最初の発言も落とさない）。
-                self.chat_last_at.remove(&peer_id);
+                self.chat_buckets.remove(&peer_id);
                 self.pending_peers.remove(&peer_id);
                 self.pending_signals.retain(|(from, _)| from != &peer_id);
                 if self.peers.remove(&peer_id).is_none() {
@@ -331,19 +376,23 @@ impl CallSession {
                 {
                     return Vec::new();
                 }
-                // 同じ相手から400ms未満の連投は表示だけ落とす
-                let now = std::time::Instant::now();
-                if let Some(last) = self.chat_last_at.get(&peer_id) {
-                    if now.duration_since(*last) < std::time::Duration::from_millis(400) {
-                        return Vec::new();
-                    }
-                }
+                // 検証を通った分だけトークンバケットで制限する
+                // （不正な本文・名前で正規の発言枠を消費させない）。
+                // バースト8通までは即時表示し、以降は400msで1通分
+                // 回復するまで表示だけ落とす。
                 match (
                     validate_display_name(&display_name),
                     validate_chat_text(&text),
                 ) {
                     (Ok(display_name), Some(text)) => {
-                        self.chat_last_at.insert(peer_id.clone(), now);
+                        let now = std::time::Instant::now();
+                        let bucket = self
+                            .chat_buckets
+                            .entry(peer_id.clone())
+                            .or_insert_with(|| ChatBucket::new(now));
+                        if !bucket.try_take(now) {
+                            return Vec::new();
+                        }
                         vec![SessionAction::ChatReceived {
                             peer_id,
                             display_name,
@@ -647,6 +696,46 @@ mod tests {
     }
 
     #[test]
+    fn chat_burst_of_eight_is_shown_then_rate_limited() {
+        let mut session = joined_session();
+        let chat = |session: &mut CallSession| {
+            session.handle(ServerMessage::Chat {
+                peer_id: "peer-1".into(),
+                display_name: "あお".into(),
+                text: "やあ".into(),
+            })
+        };
+        // バースト8通までは連投でも即時表示する
+        for i in 0..8 {
+            assert_eq!(chat(&mut session).len(), 1, "{i}通目");
+        }
+        // 9通目以降は回復（400msで1通分）まで落とす
+        assert!(chat(&mut session).is_empty());
+        assert!(chat(&mut session).is_empty());
+    }
+
+    #[test]
+    fn chat_bucket_refills_one_token_per_400ms() {
+        let start = std::time::Instant::now();
+        let mut bucket = ChatBucket::new(start);
+        for _ in 0..8 {
+            assert!(bucket.try_take(start));
+        }
+        assert!(!bucket.try_take(start));
+        // 400ms未満ではまだ回復しない
+        assert!(!bucket.try_take(start + std::time::Duration::from_millis(399)));
+        // ちょうど400msで1通分だけ回復する
+        assert!(bucket.try_take(start + std::time::Duration::from_millis(400)));
+        assert!(!bucket.try_take(start + std::time::Duration::from_millis(400)));
+        // 長く空けても容量8通を超えては溜まらない
+        let later = start + std::time::Duration::from_secs(60);
+        for _ in 0..8 {
+            assert!(bucket.try_take(later));
+        }
+        assert!(!bucket.try_take(later));
+    }
+
+    #[test]
     fn chat_rate_limit_resets_when_peer_rejoins() {
         let mut session = joined_session();
         let chat = |session: &mut CallSession| {
@@ -656,8 +745,10 @@ mod tests {
                 text: "やあ".into(),
             })
         };
-        assert_eq!(chat(&mut session).len(), 1);
-        // 400ms未満の連投は落とす
+        // バケットを使い切って制限にかかる状態にする
+        for _ in 0..8 {
+            assert_eq!(chat(&mut session).len(), 1);
+        }
         assert!(chat(&mut session).is_empty());
         // 退出→再入室した相手の最初の発言は落とさない
         session.handle(ServerMessage::PeerLeft {

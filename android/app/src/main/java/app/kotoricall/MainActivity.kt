@@ -324,7 +324,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.9"
+            text = "🐦 Kotori Call v1.0.0-beta.10"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -724,6 +724,7 @@ class MainActivity : Activity() {
             // 登録されていないだけ
         }
         if (isFinishing) {
+            shareConsentPending = false
             stopAudioThreads()
             // 音声のみでも前面サービスが動いているので必ず止める。
             CallService.stopCall(this)
@@ -1137,6 +1138,7 @@ class MainActivity : Activity() {
             // ミュート状態は再入室でも保持する（勝手に解除しない）。
             stopAudioThreads()
             CallService.stopCall(this)
+            shareConsentPending = false
             shareStopPending = false
             shareStartDeadlineMs = 0L
             roomCodeLabel.text = ""
@@ -1413,7 +1415,7 @@ class MainActivity : Activity() {
                         )
                     )
                 } catch (e: Exception) {
-                    toast("設定を開けませんでした。設定 > アプリ > Kotori Call > 権限 > マイク を許可してね")
+                    toast("設定を開けませんでした。設定 > アプリ > Kotori Call > 権限 で必要な許可をしてね")
                 }
             }
         } else {
@@ -1805,6 +1807,7 @@ class MainActivity : Activity() {
         stopAudioThreads()
         // 退出で前面サービスも止める（共有中でも一緒に止まる）。
         CallService.stopCall(this)
+        shareConsentPending = false
         shareStopPending = false
         shareStartDeadlineMs = 0L
         roomCodeLabel.text = ""
@@ -1856,9 +1859,20 @@ class MainActivity : Activity() {
         if (!joined || leaving) return
         shareConsentPending = true
         updateButtons()
-        val manager = getSystemService(MediaProjectionManager::class.java)
-        @Suppress("DEPRECATION")
-        startActivityForResult(manager.createScreenCaptureIntent(), REQ_CAPTURE)
+        try {
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            @Suppress("DEPRECATION")
+            startActivityForResult(manager.createScreenCaptureIntent(), REQ_CAPTURE)
+        } catch (e: Exception) {
+            // 同意画面を開けないまま待ち状態に固まらないよう戻す。
+            shareConsentPending = false
+            showLocalMessage(
+                MSG_SHARE,
+                "⚠ 画面共有の同意画面を開けませんでした。もう一度「画面を共有」を押してね"
+            )
+            toast("画面共有の同意画面を開けませんでした")
+            updateButtons()
+        }
     }
 
     @Deprecated("最小シェルのため旧APIを使用")
@@ -1913,7 +1927,8 @@ class MainActivity : Activity() {
                 showLocalMessage(
                     MSG_BLUETOOTH,
                     "⚠ Bluetoothの許可がないためスピーカーで再生します。" +
-                        "設定 > アプリ > Kotori Call > 権限 で許可するとイヤホンが使えます"
+                        "ここをタップして設定 > アプリ > Kotori Call > 権限 で許可するとイヤホンが使えます",
+                    opensSettings = true
                 )
             }
             pendingBluetoothRoute = false
@@ -2235,7 +2250,13 @@ class MainActivity : Activity() {
             return
         }
         try {
-            recorder.startRecording()
+            try {
+                recorder.startRecording()
+            } catch (e: Exception) {
+                // 通話中にマイクが使えなくなったことを無言にしない。
+                reportMicFailure(generation)
+                return
+            }
             val buffer = ShortArray(FRAME_SAMPLES)
             while (isCurrentGeneration(generation)) {
                 val read = recorder.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
@@ -2246,6 +2267,7 @@ class MainActivity : Activity() {
                         if (read == buffer.size) buffer else buffer.copyOf(read)
                     )
                 } else if (read < 0) {
+                    reportMicFailure(generation)
                     break
                 }
             }
@@ -2258,6 +2280,21 @@ class MainActivity : Activity() {
                 // 既に止まっている場合
             }
             recorder.release()
+        }
+    }
+
+    /** 通話中にマイクが使えなくなったことを案内する（現行世代のみ）。 */
+    private fun reportMicFailure(generation: Int) {
+        if (!isCurrentGeneration(generation)) return
+        runOnUiThread {
+            // UIへ渡る間に退出・再入室していたら古い警告を出さない。
+            if (!isCurrentGeneration(generation)) return@runOnUiThread
+            showLocalMessage(
+                MSG_MIC,
+                "⚠ マイクを使えなくなりました。ここをタップして設定 > アプリ > Kotori Call > 権限 > マイク を確認して、一度退出して入り直してね",
+                opensSettings = true
+            )
+            toast("マイクを使えなくなりました")
         }
     }
 

@@ -702,13 +702,48 @@ pub fn validate_chat_text(text: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+/// ゼロ幅・書式文字（Unicode の Cf 系）かどうか。
+/// U+200B〜U+200D（ゼロ幅スペース／非接合子／接合子）、U+2060
+/// （ワードジョイナー）、U+FEFF（BOM）、双方向制御文字など、
+/// 見た目に現れない文字を指す。表示名に混ぜると「見えない名前」や
+/// 表示順偽装ができてしまうため、表示名検証では除去する。
+/// チャット本文では絵文字の ZWJ 結合に必要なので除去しない。
+pub fn is_format_character(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00ad}' // ソフトハイフン
+        | '\u{0600}'..='\u{0605}'
+        | '\u{061c}' // アラビア文字マーク
+        | '\u{06dd}'
+        | '\u{070f}'
+        | '\u{0890}'..='\u{0891}'
+        | '\u{08e2}'
+        | '\u{180e}' // モンゴル母音区切り（旧 Cf）
+        | '\u{200b}'..='\u{200f}' // ゼロ幅・LRM/RLM
+        | '\u{202a}'..='\u{202e}' // 双方向埋め込み・上書き
+        | '\u{2060}'..='\u{2064}' // ワードジョイナー・不可視演算子
+        | '\u{2066}'..='\u{206f}' // 双方向分離・非推奨書式
+        | '\u{feff}' // BOM / ゼロ幅非改行スペース
+        | '\u{fff9}'..='\u{fffb}' // 行間注釈
+        | '\u{110bd}'
+        | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0001}'
+        | '\u{e0020}'..='\u{e007f}' // タグ文字
+    )
+}
+
 /// 表示名の検証（前後空白を除いて 1〜32 文字）。
-/// 制御文字（NUL・改行等）は除去する。貼り付けで混入すると
-/// 参加者表示が空白化したり、改行で参加者行を偽装できてしまうため。
+/// 制御文字（NUL・改行等）とゼロ幅・書式文字（Cf系）は除去してから
+/// 空判定する。貼り付けで混入すると参加者表示が空白化したり、
+/// 改行で参加者行を偽装できてしまうため。ゼロ幅文字だけの名前は
+/// 空として弾く（UI 側では空欄と同じ「テスト」扱いになる）。
 pub fn validate_display_name(raw: &str) -> Result<String, ProtocolError> {
     let cleaned: String = raw
         .chars()
-        .filter(|c| !c.is_control() && !is_bidi_control(*c))
+        .filter(|c| !c.is_control() && !is_format_character(*c))
         .collect();
     let name = cleaned.trim();
     if name.is_empty() || name.chars().count() > 32 {
@@ -991,5 +1026,41 @@ mod tests {
         // 制御文字は除去される（参加者表示の空白化・行偽装防止）
         assert_eq!(validate_display_name("あ\0お\n").unwrap(), "あお");
         assert!(validate_display_name("\0\n").is_err());
+        // ゼロ幅・書式文字（Cf系）は除去してから空判定する。
+        // ゼロ幅だけの「見えない名前」は空として弾く。
+        for invisible in [
+            "\u{200b}",
+            "\u{200c}",
+            "\u{200d}",
+            "\u{2060}",
+            "\u{feff}",
+            "\u{00ad}",
+            "\u{061c}",
+            "\u{2064}",
+            "\u{e0041}",
+        ] {
+            assert!(
+                validate_display_name(invisible).is_err(),
+                "U+{:04X} だけの名前が通った",
+                invisible.chars().next().unwrap() as u32
+            );
+            assert!(validate_display_name(&format!(" {invisible} ")).is_err());
+        }
+        assert_eq!(
+            validate_display_name("あ\u{200b}お\u{feff}").unwrap(),
+            "あお"
+        );
+        assert_eq!(
+            validate_display_name("\u{200d}あお\u{2060}").unwrap(),
+            "あお"
+        );
+        // 文字数上限は除去後の文字数で判定する
+        assert_eq!(
+            validate_display_name(&format!("{}\u{200b}", "あ".repeat(32)))
+                .unwrap()
+                .chars()
+                .count(),
+            32
+        );
     }
 }

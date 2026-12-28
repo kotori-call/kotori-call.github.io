@@ -250,9 +250,17 @@ impl H264Decoder {
 /// 多少大きい画面も受けられるよう余裕を持たせる。壊れた／悪意ある
 /// SPS が宣言する巨大寸法で RGBA バッファを際限なく確保しないため。
 const MAX_DECODE_PIXELS: usize = 3840 * 2160;
+/// 受信フレームの辺ごとの上限。画素数だけだと 7680x1080 や
+/// 1920x4320 のような極端な縦横比も通ってしまうため、幅・高さ
+/// それぞれにも上限を設ける。
+const MAX_DECODE_WIDTH: usize = 3840;
+const MAX_DECODE_HEIGHT: usize = 2160;
 
 /// 寸法が受け付け範囲内なら RGBA バイト数を返す。
 fn rgba_len(w: usize, h: usize) -> Option<usize> {
+    if w > MAX_DECODE_WIDTH || h > MAX_DECODE_HEIGHT {
+        return None;
+    }
     let pixels = w.checked_mul(h)?;
     if pixels == 0 || pixels > MAX_DECODE_PIXELS {
         return None;
@@ -504,6 +512,11 @@ mod tests {
         assert_eq!(rgba_len(1920, 1080), Some(1920 * 1080 * 4));
         assert_eq!(rgba_len(3840, 2160), Some(3840 * 2160 * 4));
         assert_eq!(rgba_len(3841, 2160), None);
+        // 画素数が上限内でも辺の上限を超えたら受け付けない
+        assert_eq!(rgba_len(7680, 1080), None);
+        assert_eq!(rgba_len(1920, 4320), None);
+        assert_eq!(rgba_len(3841, 100), None);
+        assert_eq!(rgba_len(100, 2161), None);
         assert_eq!(rgba_len(16384, 16384), None);
         assert_eq!(rgba_len(0, 1080), None);
         assert_eq!(rgba_len(usize::MAX, 2), None);

@@ -1,4 +1,4 @@
-name: Release (v1.0.0-beta.9)
+name: Release (v1.0.0-beta.10)
 
 on:
   push:
@@ -29,13 +29,13 @@ jobs:
           IOS_RUN=$(latest_run build-ios.yml)
           echo "runs: windows=$WIN_RUN android=$AND_RUN ios=$IOS_RUN"
           test -n "$WIN_RUN" -a -n "$AND_RUN" -a -n "$IOS_RUN"
-          gh run download "$WIN_RUN" --repo "$GITHUB_REPOSITORY" -n kotori-call-v1.0.0-beta.9-windows-x64 -D tmp/windows
-          gh run download "$AND_RUN" --repo "$GITHUB_REPOSITORY" -n kotori-call-v1.0.0-beta.9-android-arm64 -D tmp/android
-          gh run download "$IOS_RUN" --repo "$GITHUB_REPOSITORY" -n kotori-call-v1.0.0-beta.9-ios -D tmp/ios
+          gh run download "$WIN_RUN" --repo "$GITHUB_REPOSITORY" -n kotori-call-v1.0.0-beta.10-windows-x64 -D tmp/windows
+          gh run download "$AND_RUN" --repo "$GITHUB_REPOSITORY" -n kotori-call-v1.0.0-beta.10-android-arm64 -D tmp/android
+          gh run download "$IOS_RUN" --repo "$GITHUB_REPOSITORY" -n kotori-call-v1.0.0-beta.10-ios -D tmp/ios
           find tmp -type f | sort
-          cp "$(find tmp/windows -name '*.exe' | head -n1)" dist/kotori-call-v1.0.0-beta.9-windows-x64.exe
-          cp "$(find tmp/android -name '*.apk' | head -n1)" dist/kotori-call-v1.0.0-beta.9-android-arm64.apk
-          cp "$(find tmp/ios -name '*.ipa' | head -n1)" dist/kotori-call-v1.0.0-beta.9-ios.ipa
+          cp "$(find tmp/windows -name '*.exe' | head -n1)" dist/kotori-call-v1.0.0-beta.10-windows-x64.exe
+          cp "$(find tmp/android -name '*.apk' | head -n1)" dist/kotori-call-v1.0.0-beta.10-android-arm64.apk
+          cp "$(find tmp/ios -name '*.ipa' | head -n1)" dist/kotori-call-v1.0.0-beta.10-ios.ipa
           ls -lh dist
 
       - name: Create release with extracted files
@@ -44,20 +44,20 @@ jobs:
         run: |
           set -euo pipefail
           cat > notes.md <<'EOF'
-          Kotori Call v1.0.0-beta.9（実機確認中のbeta）
+          Kotori Call v1.0.0-beta.10（実機確認中のbeta）
 
           - ログイン不要で部屋を作って招待文を送るだけ。ブラウザ版: https://kotori-call.github.io/
-          - 通話する全員が同じ版（v1.0.0-beta.9）に揃えてください。旧版とは通話できません
-          - Windows: kotori-call-v1.0.0-beta.9-windows-x64.exe
-          - Android: kotori-call-v1.0.0-beta.9-android-arm64.apk（上書きできない場合は旧版を削除してから入れてください）
-          - iOS: kotori-call-v1.0.0-beta.9-ios.ipa（未署名。AltStoreでの再署名が必要です）
+          - 通話する全員が同じ版（v1.0.0-beta.10）に揃えてください。旧版とは通話できません
+          - Windows: kotori-call-v1.0.0-beta.10-windows-x64.exe
+          - Android: kotori-call-v1.0.0-beta.10-android-arm64.apk（上書きできない場合は旧版を削除してから入れてください）
+          - iOS: kotori-call-v1.0.0-beta.10-ios.ipa（未署名。AltStoreでの再署名が必要です）
           - 不具合修正: 音声の二重再生、Android共有停止直後のフレーム送信、入室直前チャットの取りこぼし、ブラウザ版マイク再入室・自動再生表示・チャット位置、iOS招待コード正規化など
           EOF
-          if gh release view v1.0.0-beta.9 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload v1.0.0-beta.9 --repo "$GITHUB_REPOSITORY" --clobber dist/*
+          if gh release view v1.0.0-beta.10 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v1.0.0-beta.10 --repo "$GITHUB_REPOSITORY" --clobber dist/*
           else
-            gh release create v1.0.0-beta.9 --repo "$GITHUB_REPOSITORY" \
-              --title "Kotori Call v1.0.0-beta.9" --prerelease \
+            gh release create v1.0.0-beta.10 --repo "$GITHUB_REPOSITORY" \
+              --title "Kotori Call v1.0.0-beta.10" --prerelease \
               --notes-file notes.md dist/*
           fi
-          gh release view v1.0.0-beta.9 --repo "$GITHUB_REPOSITORY"
+          gh release view v1.0.0-beta.10 --repo "$GITHUB_REPOSITORY"

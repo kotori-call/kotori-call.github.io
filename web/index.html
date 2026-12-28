@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.9 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.10 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -33,8 +33,8 @@
   .videoFrame{position:relative;overflow:hidden;background:#111;border-radius:12px;touch-action:pan-y;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
   .videoFrame.zoomed{cursor:grab;touch-action:none}
   .videoFrame.zoomed:active{cursor:grabbing}
-  .videoFrame.zoomed video{will-change:transform}
-  video{width:100%;height:100%;min-height:180px;background:#111;border-radius:12px;aspect-ratio:16/9;object-fit:contain;display:block;transform-origin:center center;touch-action:none}
+  .videoFrame.zoomed video{will-change:transform;touch-action:none}
+  video{width:100%;height:100%;min-height:180px;background:#111;border-radius:12px;aspect-ratio:16/9;object-fit:contain;display:block;transform-origin:center center;touch-action:pan-y}
   .noSignal{position:absolute;top:0;right:0;bottom:0;left:0;display:flex;align-items:center;justify-content:center;background:#111;color:#FAF6EE;border-radius:12px;font-weight:700;letter-spacing:3px;font-size:20px;touch-action:pan-y}
   .noSignal.hidden{display:none}
   figcaption{font-size:14px;color:var(--brown)}
@@ -71,7 +71,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.9</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.10</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -334,10 +334,14 @@ class MqttSignaling{
     this.chatSeq=(initialState&&initialState.chatSeq)||0;
     this.chatText=(initialState&&initialState.chatText)||"";
     this.chatSeen=new Map(); // peer_id -> 表示済み/基準の seq
+    this.chatLastAt=new Map(); // peer_id -> 最後に表示した時刻（400ms間引き用）
+    this.chatQueue=[]; // 400ms未満で届いた分の遅延キュー（上限20）
+    this.chatQueueTimer=null;
     this.pendingChats=[]; // 入室完了前に届いた分（入室後に表示）
     this.joinedAtMs=0; this.peers=new Map(); this.pending=[];
     this.seen=new Set(); this.buf=new Uint8Array(0);
-    this.packetId=1; this.connacked=false; this.claimed=false; this.joined=false;
+    this.packetId=1; this.connacked=false; this.subacked=false; this.subPacketId=null;
+    this.subackTimer=null; this.claimed=false; this.joined=false;
     this.lastRx=Date.now(); this.closed=false; this.timers=[];
     const wsUrl=serverUrl.replace(/^mqtts:/i,"wss:").replace(/^mqtt:/i,"ws:");
     this.ws=new WebSocket(wsUrl,"mqtt");
@@ -413,9 +417,37 @@ class MqttSignaling{
       this.connacked=true; clearTimeout(this.connackTimer);
       const topics=[`${this.base}/presence/+`,`${this.base}/signal/${this.myId}/+`];
       const subBody=[0,0]; const id=this.nextId(); subBody[0]=id>>8; subBody[1]=id&255;
+      this.subPacketId=id;
       for(const t of topics)subBody.push(...mqttString(t),1);
       this.send(mqttPacket(0x82,subBody));
       this.collectDeadline=Date.now()+1200;
+      // SUBACKが返らないまま claim すると、誰の presence も見えない
+      // 空部屋として入室してしまう。5秒無応答ならエラーでロビーへ戻す。
+      this.subackTimer=setTimeout(()=>{
+        if(!this.subacked&&!this.closed){
+          this.h.onError("公開ブローカーから購読の応答がありません。もう一度試してね");
+          this.close(true);
+        }
+      },5000);
+      return;
+    }
+    if(type===9){ // SUBACK
+      if(body.length<3)return; // 戻りコード無しは未完了として扱い、5秒タイマーに任せる
+      const subId=(body[0]<<8)|body[1];
+      if(this.subPacketId!==null&&subId!==this.subPacketId)return;
+      for(let i=2;i<body.length;i++){
+        if(body[i]===0x80){ // 購読拒否: 空部屋として入室させない
+          this.h.onError("公開ブローカーに購読を拒否されました。招待文を確認してもう一度試してね");
+          this.close();
+          return;
+        }
+      }
+      if(!this.subacked){
+        this.subacked=true;
+        clearTimeout(this.subackTimer); this.subackTimer=null;
+        // retained presence は SUBACK 後に届くので、収集待ちはここから数える
+        this.collectDeadline=Date.now()+1200;
+      }
       return;
     }
     if(type!==3)return;
@@ -429,7 +461,9 @@ class MqttSignaling{
     if(packetId!==null){
       this.send(mqttPacket(0x40,[packetId>>8,packetId&255]));
       const key=packetId+"|"+topic;
-      if(this.seen.has(key))return;
+      // 重複排除は再送（DUPフラグ）の時だけ。packetIdは一周して
+      // 再利用されるので、DUPでない同IDの新規メッセージを落とさない。
+      if((header&0x08)&&this.seen.has(key))return;
       this.seen.add(key); if(this.seen.size>1024)this.seen.delete(this.seen.values().next().value);
     }
     if(payload.length>256*1024)return;
@@ -440,11 +474,54 @@ class MqttSignaling{
     }
   }
   validId(id){return /^[A-Za-z0-9_-]{3,64}$/.test(id);}
+  // chatSeen は退出時に消さない（同じ peer_id で再入室した時に
+  // retained の古いチャットを再表示しないため）。代わりに上限64で、
+  // 現在いる相手を除いて古い順（Mapの挿入順）に消す。
+  pruneChatSeen(){
+    while(this.chatSeen.size>64){
+      let removed=false;
+      for(const id of this.chatSeen.keys()){
+        if(!this.peers.has(id)){this.chatSeen.delete(id);removed=true;break;}
+      }
+      if(!removed)break;
+    }
+  }
+  dropQueuedChats(peerId){
+    if(!this.chatQueue.length)return;
+    this.chatQueue=this.chatQueue.filter(c=>c.peerId!==peerId);
+    // 先頭が消えたら待ち時間を数え直す
+    if(this.chatQueueTimer){clearTimeout(this.chatQueueTimer);this.chatQueueTimer=null;}
+    this.pumpChatQueue();
+  }
+  queueChat(peerId,name,text){
+    if(this.chatQueue.length>=20)this.chatQueue.shift(); // 上限20、古い分から落とす
+    this.chatQueue.push({peerId:peerId,name:name,text:text});
+    this.pumpChatQueue();
+  }
+  pumpChatQueue(){
+    if(this.chatQueueTimer||this.closed)return;
+    while(this.chatQueue.length){
+      const head=this.chatQueue[0];
+      // 退出した相手・自分が未入室の分は表示しない
+      if(!this.joined||!this.peers.has(head.peerId)){this.chatQueue.shift();continue;}
+      const wait=400-(Date.now()-(this.chatLastAt.get(head.peerId)||0));
+      if(wait>0){
+        this.chatQueueTimer=setTimeout(()=>{
+          this.chatQueueTimer=null; this.pumpChatQueue();
+        },wait);
+        return;
+      }
+      this.chatQueue.shift();
+      this.chatLastAt.set(head.peerId,Date.now());
+      try{if(this.h.onChat)this.h.onChat(head.peerId,head.name,head.text);}catch(e){}
+    }
+  }
   onPresence(peerId,payload,retain){
     if(peerId===this.myId||!this.validId(peerId))return;
     if(payload.length===0){
       if(this.peers.delete(peerId)&&this.joined)this.h.onPeerLeft(peerId);
-      this.chatSeen.delete(peerId);
+      this.pruneChatSeen();
+      this.dropQueuedChats(peerId);
       this.pending=this.pending.filter(p=>p.from!==peerId);
       this.pendingChats=this.pendingChats.filter(c=>c.peerId!==peerId);
       return;
@@ -471,22 +548,31 @@ class MqttSignaling{
     var chat=parseChatField(p);
     if(!this.chatSeen.has(peerId)){
       this.chatSeen.set(peerId,chat?chat.seq:0);
-    }else if(chat&&chat.seq>this.chatSeen.get(peerId)){
-      // 本文が不正でも seq は進める（後から小さい seq の文を出さない）
-      this.chatSeen.set(peerId,chat.seq);
-      if(!chat.text){
-        // 不正な本文は表示しない
-      }else if(this.joined){
-        // 受信レート制限: 同じ相手から400ms未満の連投は表示だけ落とす
-        // （seq は進めているので重複排除は壊れない）
-        const nowMs=Date.now();
-        if(!this.chatLastAt)this.chatLastAt=new Map();
-        if(nowMs-(this.chatLastAt.get(peerId)||0)>=400){
-          this.chatLastAt.set(peerId,nowMs);
-          if(this.h.onChat)this.h.onChat(peerId,fixedName,chat.text);
+      this.pruneChatSeen();
+    }else{
+      // 最近見た相手を新しい側へ寄せる（上限超過時に古い順で消すため）
+      const seenSeq=this.chatSeen.get(peerId);
+      this.chatSeen.delete(peerId); this.chatSeen.set(peerId,seenSeq);
+      if(chat&&chat.seq>seenSeq){
+        // 本文が不正でも seq は進める（後から小さい seq の文を出さない）
+        this.chatSeen.set(peerId,chat.seq);
+        if(!chat.text){
+          // 不正な本文は表示しない
+        }else if(this.joined){
+          // 受信レート制限: 同じ相手から400ms未満の連投は落とさず
+          // 遅延キューへ回し、400ms間隔で表示する。キューに同じ相手の
+          // 分が残っている間は順番が入れ替わらないよう必ずキューへ。
+          const nowMs=Date.now();
+          const queued=this.chatQueue.some(c=>c.peerId===peerId);
+          if(!queued&&nowMs-(this.chatLastAt.get(peerId)||0)>=400){
+            this.chatLastAt.set(peerId,nowMs);
+            if(this.h.onChat)this.h.onChat(peerId,fixedName,chat.text);
+          }else{
+            this.queueChat(peerId,fixedName,chat.text);
+          }
+        }else if(this.pendingChats.length<50){
+          this.pendingChats.push({peerId:peerId,name:fixedName,text:chat.text});
         }
-      }else if(this.pendingChats.length<50){
-        this.pendingChats.push({peerId:peerId,name:fixedName,text:chat.text});
       }
     }
     if(this.joined){
@@ -524,7 +610,7 @@ class MqttSignaling{
   tick(){
     const now=Date.now();
     if(this.connacked&&now-this.lastRx>30000){this.close();return;} // 半開き検出→再接続へ
-    if(this.connacked&&!this.claimed&&now>=this.collectDeadline){
+    if(this.connacked&&this.subacked&&!this.claimed&&now>=this.collectDeadline){
       if(this.freshOthers().length>=MAX_PEERS){this.h.onError("部屋が満員です（最大8人）");this.close(true);return;}
       this.joinedAtMs=Date.now(); this.claimed=true; this.publishPresence();
       this.claimDeadline=now+1500;
@@ -560,7 +646,8 @@ class MqttSignaling{
     for(const [id,e] of this.peers){
       if(now-e.lastSeen>15000){ // heartbeat 3秒の5回分で退出扱い
         this.peers.delete(id);
-        this.chatSeen.delete(id);
+        this.pruneChatSeen();
+        this.dropQueuedChats(id);
         this.pending=this.pending.filter(p=>p.from!==id);
         this.pendingChats=this.pendingChats.filter(c=>c.peerId!==id);
         if(this.joined)this.h.onPeerLeft(id);
@@ -584,6 +671,9 @@ class MqttSignaling{
   finish(){
     if(this.closed)return; this.closed=true;
     clearTimeout(this.connackTimer);
+    clearTimeout(this.subackTimer); this.subackTimer=null;
+    clearTimeout(this.chatQueueTimer); this.chatQueueTimer=null;
+    this.chatQueue=[];
     this.timers.forEach(clearInterval);
     this.h.onClose(this.final);
   }
@@ -610,6 +700,23 @@ async function iceServers(){
   return servers;
 }
 
+// TURN資格は24時間で期限切れ。期限の1時間前を切ったら作り直す。
+// 同時呼び出しで二重生成しないよう、生成中の Promise を共有する。
+function ensureIce(){
+  if(state.ice&&Date.now()<=state.iceExpiresAt-3600000)
+    return Promise.resolve(state.ice);
+  if(state.icePromise)return state.icePromise;
+  var promise=iceServers().then(function(servers){
+    state.ice=servers;
+    state.iceExpiresAt=Date.now()+86400000;
+    return servers;
+  });
+  state.icePromise=promise;
+  var clear=function(){if(state.icePromise===promise)state.icePromise=null;};
+  promise.then(clear,clear);
+  return promise;
+}
+
 // ---------- 通話本体 ----------
 const state={
   sig:null,server:PUBLIC_URL,code:"",name:"",myId:"",
@@ -618,7 +725,7 @@ const state={
   muted:false,sharing:false,joined:false,leaving:false,reconnectAttempt:0,reconnectTimer:null,
   entering:false,shareStarting:false,shareToken:null,connectGen:0,everJoined:false,fatalJoinError:null,lastErrorMsg:null,
   micPromise:null,meterToken:null,roomFullSince:0,roomFullRetry:false,meterRafId:null,meterUsesTimeout:false,
-  iceExpiresAt:0,
+  iceExpiresAt:0,icePromise:null,meterAnalyser:null,
   creatingPeers:new Map(),signalChains:new Map(),
   chatSeq:0,chatText:"",
   audioCtx:null,dummyAudioCtx:null,ice:null,notifyAudioCtx:null,peerNoticeTimer:null,meLi:null
@@ -716,8 +823,18 @@ function analyserFor(stream){
   state.audioCtx=state.audioCtx||new AC();
   resumeAudioCtx(state.audioCtx); // 自動再生制限で止まっていたら再開を試みる
   const src=state.audioCtx.createMediaStreamSource(stream);
-  const an=state.audioCtx.createAnalyser(); an.fftSize=512; src.connect(an);
+  let an;
+  try{
+    an=state.audioCtx.createAnalyser(); an.fftSize=512; src.connect(an);
+  }catch(e){try{src.disconnect();}catch(e2){}throw e;}
+  an._source=src; // 解放時に source ごと切るため保持する
   return an;
+}
+function disposeAnalyser(an){
+  if(!an)return;
+  try{if(an._source)an._source.disconnect();}catch(e){}
+  try{an.disconnect();}catch(e){}
+  an._source=null; an._levelBuf=null;
 }
 function levelOf(an){
   if(!an)return 0;
@@ -733,6 +850,7 @@ function startMeter(stream,el){
   stopMeter();
   const an=analyserFor(stream);
   if(!an)return;
+  state.meterAnalyser=an;
   var token={};
   state.meterToken=token;
   var useRaf=!!window.requestAnimationFrame;
@@ -746,6 +864,7 @@ function startMeter(stream,el){
 }
 function stopMeter(){
   state.meterToken=null;
+  disposeAnalyser(state.meterAnalyser); state.meterAnalyser=null;
   if(state.meterRafId!==null&&state.meterRafId!==undefined){
     try{
       if(state.meterUsesTimeout)clearTimeout(state.meterRafId);
@@ -991,8 +1110,44 @@ function pollPeerQuality(p){
     }
   }catch(e){callbackForm();}
 }
+// ICE watchdog: offerer だけが、failed または disconnected 10秒超で
+// 5秒間隔・上限6回まで ICE restart の offer を送り直す。
+// connected/completed で回数をリセットする。
+function checkIceWatchdog(peer){
+  if(!peer.isOfferer||!peer.pc)return;
+  const st=peer.pc.iceConnectionState, now=Date.now();
+  if(st==="connected"||st==="completed"){
+    peer.restartAttempts=0; peer.disconnectedSince=0; return;
+  }
+  if(st==="disconnected"){
+    if(!peer.disconnectedSince)peer.disconnectedSince=now;
+  }else if(st!=="failed"){
+    peer.disconnectedSince=0; return; // new/checking/closed等は様子見
+  }
+  const need=st==="failed"||now-peer.disconnectedSince>10000;
+  if(!need||peer.restartAttempts>=6)return;
+  if(now-(peer.lastRestartAt||0)<5000)return;
+  if(peer.pc.signalingState!=="stable")return; // 交渉中は次のポーリングで
+  if(state.peers.get(peer.info.peer_id)!==peer||!state.sig)return;
+  peer.restartAttempts++; peer.lastRestartAt=now;
+  restartPeer(peer);
+}
+async function restartPeer(peer){
+  var sig=state.sig;
+  try{
+    // restart前に TURN資格が期限1時間前なら更新して差し替える
+    const servers=await ensureIce();
+    if(state.peers.get(peer.info.peer_id)!==peer||state.sig!==sig)return;
+    if(peer.pc.setConfiguration){
+      try{peer.pc.setConfiguration({iceServers:servers});}catch(e){}
+    }
+  }catch(e){}
+  if(state.peers.get(peer.info.peer_id)!==peer||state.sig!==sig)return;
+  if(peer.pc.signalingState!=="stable")return;
+  offerTo(peer,true);
+}
 setInterval(function(){
-  for(const p of state.peers.values())pollPeerQuality(p);
+  for(const p of state.peers.values()){pollPeerQuality(p);checkIceWatchdog(p);}
 },2000);
 
 // 相手の行（名前・品質・音量スライダー）は一度だけ作って再利用する。
@@ -1221,8 +1376,14 @@ async function createPeerInternal(info){
   if(state.peers.has(info.peer_id))return state.peers.get(info.peer_id);
   var PC=window.RTCPeerConnection||window.webkitRTCPeerConnection;
   if(!PC)throw new Error("このブラウザは通話（WebRTC）に対応してないよ。ブラウザを更新してね");
-  const pc=new PC({iceServers:state.ice});
-  const peer={info,pc,isOfferer:state.myId<info.peer_id,restartAttempts:0,analyser:null,dummyTracks:[],
+  // TURN資格が期限1時間前なら更新してから作る（同時呼び出しは共有）
+  const ice=await ensureIce();
+  if(state.peers.has(info.peer_id))return state.peers.get(info.peer_id);
+  // 資格更新を待つ間に相手が退出・自分が離脱していたら作らない
+  if(!state.sig||!state.sig.peers.has(info.peer_id))return null;
+  const pc=new PC({iceServers:ice});
+  const peer={info,pc,isOfferer:state.myId<info.peer_id,restartAttempts:0,disconnectedSince:0,
+    lastRestartAt:0,analyser:null,dummyTracks:[],
     pendingIce:[],everShared:!!info.sharing,volume:1,lastRttMs:null,statsBusy:false};
   state.peers.set(info.peer_id,peer);
   // 音声・画面の送受信枠を最初から用意（共有開始は replaceTrack で済む）。
@@ -1314,6 +1475,7 @@ async function createPeerInternal(info){
       try{peer.audioEl.volume=(peer.volume===undefined?1:peer.volume);}catch(e){}
       peer.audioEl.srcObject=stream;
       safePlay(peer.audioEl);
+      disposeAnalyser(peer.analyser); peer.analyser=null;
       try{peer.analyser=analyserFor(stream);}catch(e){}
     }else{
       peer.videoTrack=ev.track;
@@ -1323,15 +1485,16 @@ async function createPeerInternal(info){
   };
   pc.oniceconnectionstatechange=()=>{
     updateQualityText(peer);
-    if(pc.iceConnectionState==="failed"&&peer.isOfferer&&peer.restartAttempts<3){
-      peer.restartAttempts++;
-      var sigAtSchedule=state.sig;
-      setTimeout(()=>{
-        if(state.peers.get(info.peer_id)===peer&&state.sig&&state.sig===sigAtSchedule)
-          offerTo(peer,true);
-      },1000);
+    // restart 自体は2秒ポーリングの watchdog が行う。ここでは
+    // disconnected 開始時刻の記録と、復旧時の回数リセットだけする。
+    const st=pc.iceConnectionState;
+    if(st==="connected"||st==="completed"){
+      peer.restartAttempts=0; peer.disconnectedSince=0;
+    }else if(st==="disconnected"){
+      if(!peer.disconnectedSince)peer.disconnectedSince=Date.now();
+    }else if(st!=="failed"){
+      peer.disconnectedSince=0;
     }
-    if(pc.iceConnectionState==="connected")peer.restartAttempts=0;
   };
   renderPeers();
   if(peer.isOfferer)await offerTo(peer,false);
@@ -1373,6 +1536,7 @@ async function handleSignalSerial(from,payload){
     const info=state.sig&&(state.sig.peers.get(from)||{}).info;
     if(!info)return;
     peer=await createPeer(info);
+    if(!peer)return; // 作成待ちの間に退出していた
   }
   try{
     if(payload.kind==="offer"){
@@ -1406,6 +1570,7 @@ async function handleSignalSerial(from,payload){
 }
 function removePeer(id){
   const p=state.peers.get(id); if(!p)return;
+  disposeAnalyser(p.analyser); p.analyser=null;
   try{p.pc.close();}catch(e){}
   if(p.audioEl)playRetryEls.delete(p.audioEl);
   if(p.videoEl)playRetryEls.delete(p.videoEl);
@@ -1446,11 +1611,7 @@ function backToLobby(msg){
 }
 async function connect(){
   const gen=state.connectGen;
-  // TURN資格情報は24時間で期限切れ。再接続時は期限が近ければ作り直す。
-  if(!state.ice||Date.now()>state.iceExpiresAt-3600000){
-    state.ice=await iceServers();
-    state.iceExpiresAt=Date.now()+86400000;
-  }
+  await ensureIce(); // TURN資格が期限1時間前なら作り直す
   if(gen!==state.connectGen)return; // 退出・再入室と競合したら古い接続は捨てる
   $("status").textContent=state.reconnectAttempt?"再接続中…":"接続中…";
   let sig;

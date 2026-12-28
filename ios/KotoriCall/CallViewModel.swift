@@ -452,8 +452,9 @@ final class CallViewModel: ObservableObject {
         // 1. 「ルームコード: XXXX」のラベル付き（招待文の正式形式。
         //    数字なしコードでも確実に読める）
         // 2. 20文字の英数字トークン（ログイン不要モードのコード。
-        //    数字を含まない場合があるので数字必須にしない）
-        // 3. 旧形式: 数字＋大文字を含む4〜32文字（最長を採用）
+        //    数字を含まない場合があるので数字必須にしない。小文字も可）
+        // 3. 旧形式: 数字＋英字を含む4〜32文字（最長を採用。小文字も可で、
+        //    大文字化は後段の uppercased() に任せる）
         var code: String?
         if let regex = try? NSRegularExpression(
             pattern: "ルームコード\\s*[:：]?\\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)"),
@@ -478,14 +479,14 @@ final class CallViewModel: ObservableObject {
         if code == nil {
             code = words.first(where: { word in
                 word.count == 20
-                    && word.allSatisfy({ $0.isUppercase || $0.isNumber })
+                    && word.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) })
             })
         }
         if code == nil {
             code = words.filter({ word in
                 (4...32).contains(word.count)
-                    && word.contains(where: { $0.isNumber })
-                    && word.contains(where: { $0.isUppercase })
+                    && word.contains(where: { $0.isASCII && $0.isNumber })
+                    && word.contains(where: { $0.isASCII && $0.isLetter })
             }).max(by: { $0.count < $1.count })
         }
         guard let code else {

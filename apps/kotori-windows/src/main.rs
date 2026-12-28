@@ -23,7 +23,8 @@ use kotori_core::{
     ScreenShareProfile,
 };
 use kotori_protocol::{
-    validate_chat_text, Invite, PeerInfo, RoomCode, MAX_CHAT_TEXT_CHARS, PUBLIC_SIGNALING_URL,
+    is_format_character, validate_chat_text, Invite, PeerInfo, RoomCode, MAX_CHAT_TEXT_CHARS,
+    PUBLIC_SIGNALING_URL,
 };
 
 /// 内蔵シグナリングサーバーのポート（「部屋を作る」用）。
@@ -55,6 +56,17 @@ const UI_LEVEL_IN_FLIGHT: usize = 2;
 /// UI未処理の落としてよい通知（チャット・ステータス）の上限。
 /// 残りの枠は入退室・切断などの状態通知用に空けておく。
 const UI_DROPPABLE_IN_FLIGHT: usize = 128;
+/// UI未処理の最新値系通知（発話中・相手の状態・再接続中など）の上限。
+/// 次の通知で上書きされる類なので、溜まったら古い分ではなく
+/// 新規分を落としてよい。残りの枠は優先通知用に空けておく。
+const UI_LATEST_IN_FLIGHT: usize = 32;
+/// 落としてよい分（映像・音量・チャット等・最新値系）の合計上限が
+/// キュー容量未満であること。差分が Joined / Disconnected /
+/// ChatSent 等の優先通知用に予約される枠になる。
+const _: () = assert!(
+    UI_VIDEO_IN_FLIGHT + UI_LEVEL_IN_FLIGHT + UI_DROPPABLE_IN_FLIGHT + UI_LATEST_IN_FLIGHT
+        < UI_EVENT_CAPACITY
+);
 
 // Kotori 本体（軽くて、静かな、みんなの巣）に寄せた配色:
 // 温かい生成り色の背景、墨色の文字、葉っぱの緑のアクセント、巣の茶色。
@@ -514,25 +526,42 @@ enum UiEvent {
 
 /// 通話スレッド→UI の有界イベント送信口。
 ///
+/// 通話スレッドを UI 待ちで止めないため、送信は全て `try_send`。
+/// 最小化中など UI が受け取れない間は次のように振る舞う。
+///
 /// - 相手画面・マイク音量は未処理上限を超えたら捨てる（次のフレーム／
 ///   通知で追いつく。最小化中にRGBAが溜まってメモリを食わない）。
 /// - チャット・ステータスは上限を超えたら捨てる（ログ自体も50件上限）。
-/// - 入退室・切断などの状態通知は落とさず、キュー満杯なら空くまで待つ。
-///   落としてよい分に上限があるので、通常は待ちに入らない。
+/// - 発話中・相手の状態・再接続中などの最新値系も上限を超えたら
+///   捨てる（次の通知／Joined・Disconnected で状態は追いつく）。
+/// - Joined / Disconnected / ChatSent / 入退室などの優先通知には、
+///   落としてよい分の上限合計を差し引いた枠が予約されているので、
+///   落としてよい分でキューが埋まって優先通知が入らないことはない。
+///   優先通知自体でキューが満杯の時だけ、その分を捨てる
+///   （待って通話スレッドを止めるよりまし）。
 struct UiEventSender {
     tx: SyncSender<UiEvent>,
     video_in_flight: Arc<InFlightLimiter>,
     level_in_flight: Arc<InFlightLimiter>,
     droppable_in_flight: Arc<InFlightLimiter>,
+    latest_in_flight: Arc<InFlightLimiter>,
 }
 
 impl UiEventSender {
     /// キューへ積めたら true。落とした／UIが閉じていたら false。
+    /// 決してブロックしない。
     fn send(&self, event: UiEvent) -> bool {
         let limiter = match &event {
             UiEvent::RemoteVideo(..) => Some(&self.video_in_flight),
             UiEvent::SelfLevel(_) => Some(&self.level_in_flight),
             UiEvent::Chat { .. } | UiEvent::Status(_) => Some(&self.droppable_in_flight),
+            UiEvent::PeerSpeaking(..)
+            | UiEvent::SelfSpeaking(_)
+            | UiEvent::PeerState(_)
+            | UiEvent::Reconnecting { .. } => Some(&self.latest_in_flight),
+            // 優先通知（Joined / Disconnected / ChatSent / PeerJoined /
+            // PeerLeft / PeerConnected / InviteUrl）は落としてよい分の
+            // 上限で予約された枠を使う。
             _ => None,
         };
         match limiter {
@@ -546,7 +575,7 @@ impl UiEventSender {
                 }
                 true
             }
-            None => self.tx.send(event).is_ok(),
+            None => self.tx.try_send(event).is_ok(),
         }
     }
 }
@@ -728,6 +757,7 @@ struct KotoriApp {
     event_video_in_flight: Arc<InFlightLimiter>,
     event_level_in_flight: Arc<InFlightLimiter>,
     event_droppable_in_flight: Arc<InFlightLimiter>,
+    event_latest_in_flight: Arc<InFlightLimiter>,
     /// マイク送信ゲート（入室中だけ開く。音量メーターは閉じていても動く）。
     mic_gate: Arc<MediaGate>,
     /// 画面送信ゲート（共有中だけ開く）。
@@ -779,11 +809,13 @@ impl Default for KotoriApp {
         let event_video_in_flight = InFlightLimiter::new(UI_VIDEO_IN_FLIGHT);
         let event_level_in_flight = InFlightLimiter::new(UI_LEVEL_IN_FLIGHT);
         let event_droppable_in_flight = InFlightLimiter::new(UI_DROPPABLE_IN_FLIGHT);
+        let event_latest_in_flight = InFlightLimiter::new(UI_LATEST_IN_FLIGHT);
         let event_tx = UiEventSender {
             tx: event_tx,
             video_in_flight: event_video_in_flight.clone(),
             level_in_flight: event_level_in_flight.clone(),
             droppable_in_flight: event_droppable_in_flight.clone(),
+            latest_in_flight: event_latest_in_flight.clone(),
         };
         let (tailscale_install_tx, tailscale_install_rx) = channel::<String>();
         let playback = audio::new_playback_buffer();
@@ -848,6 +880,7 @@ impl Default for KotoriApp {
             event_video_in_flight,
             event_level_in_flight,
             event_droppable_in_flight,
+            event_latest_in_flight,
             mic_gate,
             screen_gate,
             mic_in_flight,
@@ -992,8 +1025,13 @@ fn mic_guidance(error: &str) -> String {
 
 /// 表示名を決める。空欄ならブラウザ版と同じ「テスト」で入室する。
 fn validate_display_name(raw: &str) -> Option<String> {
-    // 制御文字（NUL・改行等）はプロトコル側と同じく除去する。
-    let cleaned: String = raw.chars().filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect();
+    // 制御文字（NUL・改行等）とゼロ幅・書式文字（Cf系）は
+    // プロトコル側と同じく除去してから空判定する。ゼロ幅文字だけの
+    // 入力は空欄と同じく「テスト」になる（見えない名前で入らない）。
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !is_format_character(*c))
+        .collect();
     let name = cleaned.trim();
     if name.is_empty() {
         Some("テスト".to_string())
@@ -1004,6 +1042,19 @@ fn validate_display_name(raw: &str) -> Option<String> {
     } else {
         Some(name.to_string())
     }
+}
+
+/// 接続先とルームコードから招待文を作る。コードが不正なら None。
+/// 部屋を作った人だけでなく、入室した人が別の友達を呼ぶ時にも使う。
+fn invite_text(server_url: &str, room_code: &str) -> Option<String> {
+    let room_code = RoomCode::parse(room_code).ok()?;
+    Some(
+        Invite {
+            server_url: server_url.to_string(),
+            room_code,
+        }
+        .to_text(),
+    )
 }
 
 /// 次の再描画までの間隔。相手の画面を受信中は約60fpsで描き直さないと
@@ -1849,6 +1900,10 @@ impl KotoriApp {
                 UiEvent::Chat { .. } | UiEvent::Status(_) => {
                     self.event_droppable_in_flight.release()
                 }
+                UiEvent::PeerSpeaking(..)
+                | UiEvent::SelfSpeaking(_)
+                | UiEvent::PeerState(_)
+                | UiEvent::Reconnecting { .. } => self.event_latest_in_flight.release(),
                 _ => {}
             }
             match event {
@@ -2683,11 +2738,10 @@ impl eframe::App for KotoriApp {
                         };
                         ui.label(format!("友達の接続先サーバー: {url} {kind_label}"));
                         if ui.button("招待文をコピー").clicked() {
-                            ctx.copy_text(format!(
-                                "Kotori Callで話そう🐦 サーバー: {url} ルームコード: {}",
-                                self.room_code
-                            ));
-                            self.set_transient_status("招待文をコピーしました".into());
+                            if let Some(text) = invite_text(url, &self.room_code) {
+                                ctx.copy_text(text);
+                                self.set_transient_status("招待文をコピーしました".into());
+                            }
                         }
                     }
                     match (self.invite_kind, self.tailscale_ip) {
@@ -2716,6 +2770,16 @@ impl eframe::App for KotoriApp {
                     ui.small(
                         "LAN／Tailscaleで作った場合は、初回にWindowsファイアウォールでこのアプリの許可が必要なことがあります。直接つながらない回線ではTURN中継が使われるので、ポート開放は不要です。",
                     );
+                } else {
+                    // 入室した人も別の友達を呼べるよう、自分の接続先と
+                    // ルームコードから招待文をコピーできるようにする。
+                    if ui.button("招待文をコピー").clicked() {
+                        if let Some(text) = invite_text(&self.server_url, &self.room_code) {
+                            ctx.copy_text(text);
+                            self.set_transient_status("招待文をコピーしました".into());
+                        }
+                    }
+                    ui.small("招待文を渡せば別の友達もこの部屋に入れるよ。招待文は友達以外に渡さないでね。");
                 }
             }
 
@@ -3304,17 +3368,19 @@ mod tests {
     #[test]
     fn ui_event_sender_bounds_video_level_and_droppable() {
         // 最小化中など UI が受け取れなくても、相手画面・音量・
-        // チャット／ステータスが際限なく溜まらない。状態通知用の
-        // 枠は落としてよい分で埋まらない。
-        let (tx, rx) = sync_channel::<UiEvent>(8);
+        // チャット／ステータス・最新値系が際限なく溜まらない。
+        // 優先通知用の枠は落としてよい分で埋まらない。
+        let (tx, rx) = sync_channel::<UiEvent>(16);
         let video = InFlightLimiter::new(2);
         let level = InFlightLimiter::new(2);
         let droppable = InFlightLimiter::new(2);
+        let latest = InFlightLimiter::new(2);
         let sender = UiEventSender {
             tx,
             video_in_flight: video.clone(),
             level_in_flight: level.clone(),
             droppable_in_flight: droppable.clone(),
+            latest_in_flight: latest.clone(),
         };
         let frame = || UiEvent::RemoteVideo("peer".into(), 1, 1, vec![0; 4]);
         assert!(sender.send(frame()));
@@ -3326,7 +3392,15 @@ mod tests {
         assert!(sender.send(UiEvent::Status("a".into())));
         assert!(sender.send(UiEvent::Status("b".into())));
         assert!(!sender.send(UiEvent::Status("c".into())));
-        // 状態通知はまだ積める（枠が残っている）
+        // 最新値系（発話中・再接続中など）も上限で捨てる
+        assert!(sender.send(UiEvent::PeerSpeaking("peer".into(), true)));
+        assert!(sender.send(UiEvent::Reconnecting {
+            attempt: 1,
+            delay_secs: 1,
+        }));
+        assert!(!sender.send(UiEvent::SelfSpeaking(true)));
+        assert!(!sender.send(UiEvent::PeerSpeaking("peer".into(), false)));
+        // 落としてよい分が上限いっぱいでも優先通知はまだ積める
         assert!(sender.send(UiEvent::Disconnected(None)));
         // UI が受け取って枠を返せば次が積める
         match rx.try_recv() {
@@ -3334,6 +3408,33 @@ mod tests {
             _ => panic!("expected video event"),
         }
         assert!(sender.send(frame()));
+    }
+
+    #[test]
+    fn ui_event_sender_reserves_room_for_priority_events() {
+        // 落としてよい分を上限まで積んでも、予約枠のおかげで
+        // Joined / Disconnected / ChatSent はまだ積める。
+        // 優先通知でキューが満杯になってもブロックせず false を返す。
+        let (tx, _rx) = sync_channel::<UiEvent>(6);
+        let sender = UiEventSender {
+            tx,
+            video_in_flight: InFlightLimiter::new(1),
+            level_in_flight: InFlightLimiter::new(1),
+            droppable_in_flight: InFlightLimiter::new(1),
+            latest_in_flight: InFlightLimiter::new(1),
+        };
+        assert!(sender.send(UiEvent::RemoteVideo("peer".into(), 1, 1, vec![0; 4])));
+        assert!(sender.send(UiEvent::SelfLevel(0.5)));
+        assert!(sender.send(UiEvent::Status("a".into())));
+        assert!(sender.send(UiEvent::PeerSpeaking("peer".into(), true)));
+        // 落としてよい分はこれ以上積めない
+        assert!(!sender.send(UiEvent::Status("b".into())));
+        assert!(!sender.send(UiEvent::SelfSpeaking(true)));
+        // 優先通知は予約枠（残り2）へ積める
+        assert!(sender.send(UiEvent::Joined(Vec::new())));
+        assert!(sender.send(UiEvent::ChatSent("やあ".into())));
+        // 満杯でも待たずに捨てる（通話スレッドをブロックしない）
+        assert!(!sender.send(UiEvent::Disconnected(None)));
     }
 
     #[test]
@@ -3347,6 +3448,36 @@ mod tests {
             Some(32)
         );
         assert_eq!(validate_display_name(&"あ".repeat(33)), None);
+        // ゼロ幅・書式文字だけの入力は空欄と同じ「テスト」になる
+        for invisible in ["\u{200b}", "\u{200c}", "\u{200d}", "\u{2060}", "\u{feff}"] {
+            assert_eq!(
+                validate_display_name(invisible),
+                Some("テスト".to_string()),
+                "U+{:04X} だけの名前",
+                invisible.chars().next().unwrap() as u32
+            );
+            assert_eq!(
+                validate_display_name(&format!(" {invisible} ")),
+                Some("テスト".to_string())
+            );
+        }
+        // 名前に混ざったゼロ幅・書式文字は除去される
+        assert_eq!(
+            validate_display_name("あ\u{200b}お\u{feff}"),
+            Some("あお".to_string())
+        );
+    }
+
+    #[test]
+    fn invite_text_built_from_server_url_and_room_code() {
+        // 入室者が別の友達を呼ぶ用の招待文（貼り付け側で読み取れる形）
+        let text = invite_text(PUBLIC_SIGNALING_URL, "abcd-1234").unwrap();
+        let parsed = Invite::parse(&text).unwrap();
+        assert_eq!(parsed.server_url, PUBLIC_SIGNALING_URL);
+        assert_eq!(parsed.room_code.as_str(), "ABCD1234");
+        // コードが不正なら招待文は作らない
+        assert_eq!(invite_text(PUBLIC_SIGNALING_URL, "ab"), None);
+        assert_eq!(invite_text(PUBLIC_SIGNALING_URL, ""), None);
     }
 
     #[test]

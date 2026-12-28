@@ -284,14 +284,26 @@ impl Shared {
         if text.is_empty() {
             return;
         }
-        let name: String = display_name
+        let cleaned: String = display_name
             .chars()
             .filter(|c| !c.is_control() && !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
             .collect::<String>()
             .trim()
-            .chars()
-            .take(32)
-            .collect();
+            .to_string();
+        // 自分の表示は「名前（自分）」。32文字切りで接尾辞が消えないよう、
+        // 接尾辞の分だけ名前側を短く切る。
+        const SELF_SUFFIX: &str = "（自分）";
+        let name: String = if let Some(base) = cleaned.strip_suffix(SELF_SUFFIX) {
+            let base = base.trim_end();
+            let base = if base.is_empty() { "テスト" } else { base };
+            let base: String = base
+                .chars()
+                .take(32 - SELF_SUFFIX.chars().count())
+                .collect();
+            format!("{base}{SELF_SUFFIX}")
+        } else {
+            cleaned.chars().take(32).collect()
+        };
         let name = if name.is_empty() { "テスト" } else { &name };
         self.chat_log.push_back(format!("{name}: {text}"));
         while self.chat_log.len() > MAX_CHAT_LINES {
@@ -583,8 +595,17 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
                 };
                 shared.push_chat(&display_name, &text);
             }
-            // 自分のログは送信時に表示済み（Windows版はこのイベントで表示）。
-            CallEvent::ChatSent(_) => {}
+            CallEvent::ChatSent(text) => {
+                let Some(mut shared) = lock_shared_current(generation) else {
+                    break;
+                };
+                let name = if shared.self_name.is_empty() {
+                    "テスト".to_string()
+                } else {
+                    shared.self_name.clone()
+                };
+                shared.push_chat(&format!("{name}（自分）"), &text);
+            }
             CallEvent::Error(message) => {
                 let Some(mut shared) = lock_shared_current(generation) else {
                     break;
@@ -869,32 +890,20 @@ pub extern "system" fn Java_app_kotoricall_NativeBridge_sendChat(
     if text.is_empty() {
         return 0;
     }
-    // 世代と自分の表示名を控えてから送る。送信中に退出・再入室したら、
-    // 自分の分を新しい部屋のログへ混ぜない。
-    let (generation, self_name) = {
-        let shared = lock_shared();
-        if !shared.joined {
-            return 0;
-        }
-        let name = if shared.self_name.is_empty() {
-            "テスト".to_string()
-        } else {
-            shared.self_name.clone()
-        };
-        (shared.generation, name)
-    };
+    // 自分の分の表示は ChatSent イベント側で行う（世代チェック付き）。
+    // ここでは未入室チェックと送信結果だけを見る。
+    if !lock_shared().joined {
+        return 0;
+    }
     let sent = match lock_call().as_ref() {
         Some(state) => state.handle.send_chat(&text),
         None => false,
     };
-    if !sent {
-        return 0;
+    if sent {
+        1
+    } else {
+        0
     }
-    let mut shared = lock_shared();
-    if shared.generation == generation && shared.joined {
-        shared.push_chat(&format!("{self_name}（自分）"), &text);
-    }
-    1
 }
 
 /// NativeBridge.chatLog() に対応。チャットログ（最新50件、改行区切り）。
@@ -1197,6 +1206,12 @@ mod tests {
         assert_eq!(
             shared.chat_log.back().unwrap(),
             "テスト（自分）: やっほー🐦"
+        );
+        // 長い名前でも32文字切りで「（自分）」が消えない。
+        shared.push_chat(&format!("{}（自分）", "あ".repeat(40)), "ながい");
+        assert_eq!(
+            shared.chat_log.back().unwrap(),
+            &format!("{}（自分）: ながい", "あ".repeat(28))
         );
         // 退出・切断の reset でログは消え、世代は進む（UIが消去に追従できる）。
         let revision = shared.chat_revision;
