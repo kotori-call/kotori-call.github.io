@@ -75,7 +75,7 @@ struct ContentView: View {
 
     private var header: some View {
         VStack(spacing: 4) {
-            Text("🐦 Kotori Call v1.0.0-beta.11")
+            Text("🐦 Kotori Call v1.0.0-beta.12")
                 .font(.largeTitle.bold())
             Text("友達と話すための、小さな通話アプリ")
                 .font(.subheadline)
@@ -181,15 +181,18 @@ struct ContentView: View {
                 fieldLabel("表示名")
                 TextField("テスト", text: $model.displayName)
                     .textFieldStyle(KotoriFieldStyle())
+                    .disabled(model.isConnecting || model.isLeaving || model.isInRoom)
                 Button("招待文を貼り付け（サーバーとコードを自動入力）") {
                     model.pasteInvite()
                 }
+                .disabled(model.isConnecting || model.isLeaving || model.isInRoom)
                 fieldLabel("サーバーURL")
                 TextField("mqtts://broker.emqx.io:8084/mqtt", text: $model.serverURL)
                     .textFieldStyle(KotoriFieldStyle())
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
+                    .disabled(model.isConnecting || model.isLeaving || model.isInRoom)
                 Text("既定はログイン不要モードだよ。友達は招待文を貼って入るだけ（アカウントもポート開放も不要）。")
                     .font(.footnote)
                     .foregroundColor(KotoriTheme.muted)
@@ -198,6 +201,7 @@ struct ContentView: View {
                     .textFieldStyle(KotoriFieldStyle())
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
+                    .disabled(model.isConnecting || model.isLeaving || model.isInRoom)
 
                 if model.isConnecting || model.isLeaving {
                     HStack(spacing: 8) {
@@ -307,6 +311,9 @@ struct ContentView: View {
                                         .font(.footnote.bold())
                                         .foregroundColor(
                                             message.own ? KotoriTheme.nest : KotoriTheme.leaf)
+                                    Text(message.timeText)
+                                        .font(.caption)
+                                        .foregroundColor(KotoriTheme.muted)
                                     Text(message.text)
                                         .font(.body)
                                         .frame(maxWidth: .infinity, alignment: .leading)

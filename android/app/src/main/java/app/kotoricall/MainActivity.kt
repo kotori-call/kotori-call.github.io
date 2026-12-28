@@ -324,7 +324,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.11"
+            text = "🐦 Kotori Call v1.0.0-beta.12"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -924,18 +924,16 @@ class MainActivity : Activity() {
     private fun parsePeers(statusText: String): List<Pair<String, Boolean>> {
         val peers = mutableListOf<Pair<String, Boolean>>()
         for (line in statusText.lineSequence()) {
-            val connectedIndex = line.indexOf("・接続済")
-            val connectingIndex = line.indexOf("・接続中…")
-            val index = when {
-                connectedIndex >= 0 -> connectedIndex
-                connectingIndex >= 0 -> connectingIndex
-                else -> continue
-            }
+            val connectedIndex = line.lastIndexOf("・接続済")
+            val connectingIndex = line.lastIndexOf("・接続中…")
+            // 名前自体に「・接続済」が入っても消えないよう最後の出現を使う
+            val index = maxOf(connectedIndex, connectingIndex)
+            if (index < 0) continue
             val name = line.substring(0, index)
                 .removePrefix("🟢 ")
                 .removeSuffix("・🎙話してます")
             if (name.isNotEmpty()) {
-                peers.add(name to (connectedIndex >= 0))
+                peers.add(name to (connectedIndex > connectingIndex))
             }
         }
         return peers

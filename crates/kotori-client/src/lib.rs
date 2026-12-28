@@ -1554,7 +1554,7 @@ async fn create_peer(
                 // ブラウザの画面共有はキーフレーム間隔が長く、参加直後や
                 // IDR喪失時にいつまでも復号できないことがある。IDRを
                 // 見るまでは PLI でキーフレームを要求する（2秒間隔）。
-                let mut seen_idr = false;
+                let mut last_idr_at: Option<Instant> = None;
                 let mut last_pli_at: Option<Instant> = None;
                 while let Ok((packet, _)) = track.read_rtp().await {
                     match track.kind() {
@@ -1584,7 +1584,7 @@ async fn create_peer(
                                 packet.header.marker,
                             ) {
                                 if media::annexb_has_idr(&annexb) {
-                                    seen_idr = true;
+                                    last_idr_at = Some(Instant::now());
                                 }
                                 if events.capacity() > 32 {
                                     let _ = events.try_send(CallEvent::RemoteVideo {
@@ -1593,7 +1593,10 @@ async fn create_peer(
                                     });
                                 }
                             }
-                            if !seen_idr
+                            // IDR喪失で参照が壊れても復旧できるよう、
+                            // 6秒IDRが無ければPLIを再送する。
+                            if last_idr_at
+                                .map_or(true, |at| at.elapsed() >= Duration::from_secs(6))
                                 && last_pli_at
                                     .map_or(true, |at| at.elapsed() >= Duration::from_secs(2))
                             {

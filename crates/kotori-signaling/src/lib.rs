@@ -193,7 +193,15 @@ async fn handle_socket(socket: axum::extract::ws::WebSocket, rooms: SharedRooms)
     let mut muted = false;
     let mut sharing = false;
 
-    while let Some(Ok(axum::extract::ws::Message::Text(text))) = receiver.next().await {
+    // Ping/Pong/Binary は接続維持用なので切らない。以前は Text 以外で
+    // ループを抜け、クライアントの15秒 Ping で LAN 通話が切れていた。
+    while let Some(Ok(message)) = receiver.next().await {
+        let axum::extract::ws::Message::Text(text) = message else {
+            if matches!(message, axum::extract::ws::Message::Close(_)) {
+                break;
+            }
+            continue;
+        };
         let Ok(msg) = serde_json::from_str::<ClientMessage>(&text) else {
             let _ = tx.send(ServerMessage::Error {
                 code: "bad_message".into(),

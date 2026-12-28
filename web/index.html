@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.11 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.12 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -71,7 +71,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.11</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.12</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -82,6 +82,7 @@
     <label for="invite">招待文をもらった人はここに貼ってね</label>
     <textarea id="invite" rows="3" placeholder="Kotori Callで話そう🐦 サーバー: mqtts://… ルームコード: …"></textarea>
     <div class="row"><button type="button" id="join">部屋に入る</button></div>
+    <div class="row hidden" id="rejoinRow"><button type="button" id="rejoin">↩ 同じ部屋に戻る</button></div>
     <div class="row hidden" id="cancelRow"><button type="button" id="cancelEnter">キャンセル</button></div>
     <p class="small">招待文が鍵だよ。友達以外に渡さないでね。</p>
   </section>
@@ -207,7 +208,7 @@ function safePlay(el){
 });
 function safeReplaceTrack(sender,track){
   try{
-    if(!sender||!sender.replaceTrack)return Promise.resolve();
+    if(!sender||!sender.replaceTrack)return Promise.reject(new Error("replaceTrack unsupported"));
     var r=sender.replaceTrack(track);
     return (r&&r.then)?r:Promise.resolve();
   }catch(e){return Promise.reject(e);}
@@ -1593,6 +1594,8 @@ async function createPeerInternal(info){
   if(state.peers.has(info.peer_id))return state.peers.get(info.peer_id);
   // 資格更新を待つ間に相手が退出・自分が離脱していたら作らない
   if(!state.sig||!state.sig.peers.has(info.peer_id))return null;
+  // ensureIce 待ちの間に届いた共有/ミュート切替を取りこぼさない
+  info=state.sig.peers.get(info.peer_id).info||info;
   const pc=new PC({iceServers:ice});
   const peer={info,pc,isOfferer:state.myId<info.peer_id,restartAttempts:0,disconnectedSince:0,
     lastRestartAt:0,nonStableBadSince:0,rollbackBusy:false,analyser:null,dummyTracks:[],
@@ -1805,6 +1808,9 @@ function validServerUrl(server){
     return !!u.hostname;
   }catch(e){return false;}
 }
+function rememberRoomForRejoin(){
+  if(state.code&&state.server)$("rejoinRow").classList.remove("hidden");
+}
 function backToLobby(msg){
   // 満員・拒否・接続失敗で部屋画面に取り残さずロビーへ戻す
   state.connectGen++; // 古い sig の遅延イベント・再接続タイマーを無効化
@@ -1820,6 +1826,7 @@ function backToLobby(msg){
   clearChatLog();
   $("room").classList.add("hidden");
   $("lobby").classList.remove("hidden");
+  rememberRoomForRejoin();
   if(msg)notice(msg);
 }
 async function connect(){
@@ -1935,6 +1942,7 @@ async function enter(server,code){
   var myGen=state.enterGen;
   $("create").disabled=true; $("join").disabled=true;
   $("cancelRow").classList.remove("hidden");
+  $("rejoinRow").classList.add("hidden");
   try{
     notice("");
     state.server=server; state.code=code; state.name=name;
@@ -2029,6 +2037,7 @@ $("cancelEnter").onclick=()=>{
   }
   notice("キャンセルしたよ",true);
 };
+$("rejoin").onclick=()=>{if(state.code&&state.server)enter(state.server,state.code).catch(e=>notice("部屋に戻れなかったよ: "+(e&&e.message?e.message:e)));};
 $("create").onclick=()=>{enter(PUBLIC_URL,generateCode()).catch(e=>notice("部屋を作れなかったよ: "+(e&&e.message?e.message:e)));};
 $("join").onclick=()=>{
   const parsed=parseInvite($("invite").value);
@@ -2178,8 +2187,8 @@ $("share").onclick=async()=>{
     stream.getTracks().forEach(function(t){t.stop();});
     stopShare(track); return;
   }
-  if(!stillCurrent()){
-    // replaceTrack 待ちの間に退出→再入室等していたら共有開始しない
+  if(!stillCurrent()||state.screenTrack!==track||track.readyState!=="live"){
+    // replaceTrack 待ちの間に停止・退出等していたら共有開始しない
     finishStarting();
     stream.getTracks().forEach(function(t){t.stop();});
     stopShare(track); return;
@@ -2228,6 +2237,7 @@ $("leave").onclick=()=>{
   clearChatLog();
   $("room").classList.add("hidden");
   $("lobby").classList.remove("hidden");
+  rememberRoomForRejoin();
   notice("退出したよ。またね🐦",true);
 };
 // チャット送信: ボタンと Enter（IME変換確定の Enter では送らない）

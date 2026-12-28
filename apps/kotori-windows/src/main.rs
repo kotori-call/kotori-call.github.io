@@ -586,9 +586,19 @@ const NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(6);
 /// チャットログに残す件数（最新50件）。
 const CHAT_LOG_MAX: usize = 50;
 
+/// チャット表示用の現在時刻（JST、HH:MM）。ブラウザ版と揃える。
+fn chat_time_hhmm() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let jst = (secs + 9 * 3600) % 86400;
+    format!("{:02}:{:02}", jst / 3600, (jst % 3600) / 60)
+}
+
 /// チャットログへ1件積み、最新 [`CHAT_LOG_MAX`] 件だけ残す。
 fn push_chat_log(log: &mut VecDeque<(String, String)>, display_name: String, text: String) {
-    log.push_back((display_name, text));
+    log.push_back((format!("[{}] {display_name}", chat_time_hhmm()), text));
     while log.len() > CHAT_LOG_MAX {
         log.pop_front();
     }

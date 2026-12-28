@@ -35,7 +35,7 @@ jobs:
         run: bash scripts/build-android.sh
 
       # 配布ファイル名にバージョンを入れる
-      # （例: kotori-call-v1.0.0-beta.11-android-arm64.apk、script が生成済み）。
+      # （例: kotori-call-v1.0.0-beta.12-android-arm64.apk、script が生成済み）。
       # バージョンは Cargo.toml の workspace version が正。
       - name: Read version
         run: |

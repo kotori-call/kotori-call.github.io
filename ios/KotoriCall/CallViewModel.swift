@@ -8,6 +8,12 @@ struct ChatMessage: Identifiable {
     let name: String
     let text: String
     let own: Bool
+    let time = Date()
+    var timeText: String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f.string(from: time)
+    }
 }
 
 /// 通話画面の状態。Rust コア（NativeBridge）との橋渡しをする。
@@ -78,6 +84,8 @@ final class CallViewModel: ObservableObject {
     private func scheduleMessageClear() {
         messageClearTask?.cancel()
         guard let current = message else { return }
+        // 音声失敗は無音のまま気づけないので自動で消さない
+        if current.contains("音声を") { return }
         let gentle = current.contains("コピーしました")
             || current.contains("読み取りました")
             || current.contains("キャンセルしました")
@@ -540,7 +548,7 @@ final class CallViewModel: ObservableObject {
         audio.onRecoveryFailed = { [weak self] error in
             Task { @MainActor in
                 self?.message =
-                    "音声を再開できませんでした: \(error.localizedDescription)"
+                    "音声を再開できませんでした: \(error.localizedDescription)。一度退出して入り直してね"
             }
         }
         remoteImage = nil
@@ -553,7 +561,7 @@ final class CallViewModel: ObservableObject {
                 message = nil
             }
         } catch {
-            message = "音声を開始できませんでした: \(error.localizedDescription)"
+            message = "音声を開始できませんでした: \(error.localizedDescription)。一度退出して入り直してね"
         }
         // 参加者・発話表示と切断検知（0.5秒間隔）。
         // スクロール中も止まらないよう .common モードで登録する。
@@ -590,16 +598,21 @@ final class CallViewModel: ObservableObject {
     private func parsePeers(_ text: String) -> [(name: String, connected: Bool)] {
         var peers: [(name: String, connected: Bool)] = []
         for line in text.split(separator: "\n") {
-            let connectedRange = line.range(of: "・接続済")
-            let connectingRange = line.range(of: "・接続中…")
-            guard let range = connectedRange ?? connectingRange else { continue }
+            let connectedRange = line.range(of: "・接続済", options: .backwards)
+            let connectingRange = line.range(of: "・接続中…", options: .backwards)
+            // 名前自体に「・接続済」が入っても消えないよう最後の出現を使う
+            let range: Range<String.Index>?
+            if let c = connectedRange, let g = connectingRange {
+                range = c.lowerBound > g.lowerBound ? c : g
+            } else { range = connectedRange ?? connectingRange }
+            guard let range else { continue }
             var name = String(line[..<range.lowerBound])
             if name.hasPrefix("🟢 ") { name = String(name.dropFirst(2)) }
             if name.hasSuffix("・🎙話してます") {
                 name = String(name.dropLast("・🎙話してます".count))
             }
             if !name.isEmpty {
-                peers.append((name: name, connected: connectedRange != nil))
+                peers.append((name: name, connected: connectedRange != nil && (connectingRange == nil || connectedRange!.lowerBound > connectingRange!.lowerBound)))
             }
         }
         return peers

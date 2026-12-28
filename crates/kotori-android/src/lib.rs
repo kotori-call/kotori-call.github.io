@@ -99,6 +99,16 @@ struct Shared {
     last_screen_sent: Option<Instant>,
 }
 
+/// チャット表示用の現在時刻（JST、HH:MM）。ブラウザ版と揃える。
+fn chat_time_hhmm() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let jst = (secs + 9 * 3600) % 86400;
+    format!("{:02}:{:02}", jst / 3600, (jst % 3600) / 60)
+}
+
 impl Shared {
     const fn new() -> Self {
         Self {
@@ -305,7 +315,8 @@ impl Shared {
             cleaned.chars().take(32).collect()
         };
         let name = if name.is_empty() { "テスト" } else { &name };
-        self.chat_log.push_back(format!("{name}: {text}"));
+        self.chat_log
+            .push_back(format!("[{}] {name}: {text}", chat_time_hhmm()));
         while self.chat_log.len() > MAX_CHAT_LINES {
             self.chat_log.pop_front();
         }
@@ -1219,23 +1230,33 @@ mod tests {
             shared.push_chat("あお", &format!("メッセージ{i}"));
         }
         assert_eq!(shared.chat_log.len(), MAX_CHAT_LINES);
-        assert_eq!(shared.chat_log.front().unwrap(), "あお: メッセージ10");
-        assert_eq!(shared.chat_log.back().unwrap(), "あお: メッセージ59");
+        assert!(shared
+            .chat_log
+            .front()
+            .unwrap()
+            .ends_with("あお: メッセージ10"));
+        assert!(shared
+            .chat_log
+            .back()
+            .unwrap()
+            .ends_with("あお: メッセージ59"));
         // 空文は入らず、改行は制御文字として除去される（他プラットフォームと統一）。
         let revision = shared.chat_revision;
         shared.push_chat("あお", "   ");
         assert_eq!(shared.chat_revision, revision);
         shared.push_chat("テスト（自分）", "やっほー\n🐦");
-        assert_eq!(
-            shared.chat_log.back().unwrap(),
-            "テスト（自分）: やっほー🐦"
-        );
+        assert!(shared
+            .chat_log
+            .back()
+            .unwrap()
+            .ends_with("テスト（自分）: やっほー🐦"));
         // 長い名前でも32文字切りで「（自分）」が消えない。
         shared.push_chat(&format!("{}（自分）", "あ".repeat(40)), "ながい");
-        assert_eq!(
-            shared.chat_log.back().unwrap(),
-            &format!("{}（自分）: ながい", "あ".repeat(28))
-        );
+        assert!(shared
+            .chat_log
+            .back()
+            .unwrap()
+            .ends_with(&format!("{}（自分）: ながい", "あ".repeat(28))));
         // 退出・切断の reset でログは消え、世代は進む（UIが消去に追従できる）。
         let revision = shared.chat_revision;
         shared.reset("退出しました");
@@ -1272,7 +1293,7 @@ mod tests {
         shared.note_since = Some(Instant::now() - ERROR_NOTE_TTL - Duration::from_secs(1));
         assert_eq!(shared.visible_note(), "切断されました");
         shared.push_chat("あ\u{1b}お", "や\u{7}あ\n🐦");
-        assert_eq!(shared.chat_log.back().unwrap(), "あお: やあ🐦");
+        assert!(shared.chat_log.back().unwrap().ends_with("あお: やあ🐦"));
     }
 
     #[test]
