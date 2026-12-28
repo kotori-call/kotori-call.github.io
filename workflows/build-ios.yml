@@ -39,3 +39,5 @@ jobs:
           name: kotori-call-v${{ env.KOTORI_VERSION }}-ios
           path: ios/build/kotori-call-v${{ env.KOTORI_VERSION }}-ios.ipa
           if-no-files-found: error
+
+# beta.10 IPA再実行用（macOSランナー確保失敗のため再push）
