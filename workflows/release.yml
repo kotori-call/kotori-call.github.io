@@ -1,4 +1,4 @@
-name: Release (v1.0.0-beta.19)
+name: Release (v1.0.0-beta.20)
 
 on:
   push:
@@ -29,13 +29,13 @@ jobs:
           IOS_RUN=$(latest_run build-ios.yml)
           echo "runs: windows=$WIN_RUN android=$AND_RUN ios=$IOS_RUN"
           test -n "$WIN_RUN" -a -n "$AND_RUN" -a -n "$IOS_RUN"
-          gh run download "$WIN_RUN" --repo "$GITHUB_REPOSITORY" -n kotori-call-v1.0.0-beta.19-windows-x64 -D tmp/windows
-          gh run download "$AND_RUN" --repo "$GITHUB_REPOSITORY" -n kotori-call-v1.0.0-beta.19-android-arm64 -D tmp/android
-          gh run download "$IOS_RUN" --repo "$GITHUB_REPOSITORY" -n kotori-call-v1.0.0-beta.19-ios -D tmp/ios
+          gh run download "$WIN_RUN" --repo "$GITHUB_REPOSITORY" -n kotori-call-v1.0.0-beta.20-windows-x64 -D tmp/windows
+          gh run download "$AND_RUN" --repo "$GITHUB_REPOSITORY" -n kotori-call-v1.0.0-beta.20-android-arm64 -D tmp/android
+          gh run download "$IOS_RUN" --repo "$GITHUB_REPOSITORY" -n kotori-call-v1.0.0-beta.20-ios -D tmp/ios
           find tmp -type f | sort
-          cp "$(find tmp/windows -name '*.exe' | head -n1)" dist/kotori-call-v1.0.0-beta.19-windows-x64.exe
-          cp "$(find tmp/android -name '*.apk' | head -n1)" dist/kotori-call-v1.0.0-beta.19-android-arm64.apk
-          cp "$(find tmp/ios -name '*.ipa' | head -n1)" dist/kotori-call-v1.0.0-beta.19-ios.ipa
+          cp "$(find tmp/windows -name '*.exe' | head -n1)" dist/kotori-call-v1.0.0-beta.20-windows-x64.exe
+          cp "$(find tmp/android -name '*.apk' | head -n1)" dist/kotori-call-v1.0.0-beta.20-android-arm64.apk
+          cp "$(find tmp/ios -name '*.ipa' | head -n1)" dist/kotori-call-v1.0.0-beta.20-ios.ipa
           ls -lh dist
 
       - name: Create release with extracted files
@@ -44,21 +44,21 @@ jobs:
         run: |
           set -euo pipefail
           cat > notes.md <<'EOF'
-          Kotori Call v1.0.0-beta.19（実機確認中のbeta）
+          Kotori Call v1.0.0-beta.20（実機確認中のbeta）
 
           - ログイン不要で部屋を作って招待文を送るだけ。ブラウザ版: https://kotori-call.github.io/
-          - 通話する全員が同じ版（v1.0.0-beta.19）に揃えてください。旧版とは通話できません
-          - Windows: kotori-call-v1.0.0-beta.19-windows-x64.exe
-          - Android: kotori-call-v1.0.0-beta.19-android-arm64.apk（上書きできない場合は旧版を削除してから入れてください）
-          - iOS: kotori-call-v1.0.0-beta.19-ios.ipa（未署名。AltStoreでの再署名が必要です）
-          - 不具合修正: 時計が進んだ端末の残像が満員判定を塞ぐ問題、入室後に9人目になってもつながってしまう問題（ブラウザ版）、待機25人目が昇格できない問題、満員で入退室を繰り返す問題、同意画面中に切断しても画面共有が始まる問題（Android）、共有者が変わってもズームが残る問題（iOS）、通知権限拒否の案内が消える問題（Android）など
-          - 追加: ブラウザ版で自分の画面共有プレビュー
+          - 通話する全員が同じ版（v1.0.0-beta.20）に揃えてください。旧版とは通話できません
+          - Windows: kotori-call-v1.0.0-beta.20-windows-x64.exe
+          - Android: kotori-call-v1.0.0-beta.20-android-arm64.apk（上書きできない場合は旧版を削除してから入れてください）
+          - iOS: kotori-call-v1.0.0-beta.20-ios.ipa（未署名。AltStoreでの再署名が必要です）
+          - 不具合修正: 同時入室の順位判定が循環して9人残る／全員出る問題、異常終了の残像が席を塞ぐ問題、待機中に届いたチャットが昇格後も出ない問題（ブラウザ版）、安定通話後の満員判定で再試行なし切断になる問題、通知権限拒否の案内が消える問題（Android）、退出ボタンが無反応になる問題・選択モニタが外れると別モニタを共有する問題（Windows）など
+          - 追加: 相手の映像が壊れた時にキーフレーム要求（PLI/FIR）へ応答して画面復旧を速くする（ネイティブ版）
           EOF
-          if gh release view v1.0.0-beta.19 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload v1.0.0-beta.19 --repo "$GITHUB_REPOSITORY" --clobber dist/*
+          if gh release view v1.0.0-beta.20 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload v1.0.0-beta.20 --repo "$GITHUB_REPOSITORY" --clobber dist/*
           else
-            gh release create v1.0.0-beta.19 --repo "$GITHUB_REPOSITORY" \
-              --title "Kotori Call v1.0.0-beta.19" --prerelease \
+            gh release create v1.0.0-beta.20 --repo "$GITHUB_REPOSITORY" \
+              --title "Kotori Call v1.0.0-beta.20" --prerelease \
               --notes-file notes.md dist/*
           fi
-          gh release view v1.0.0-beta.19 --repo "$GITHUB_REPOSITORY"
+          gh release view v1.0.0-beta.20 --repo "$GITHUB_REPOSITORY"

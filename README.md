@@ -1,4 +1,4 @@
-# Kotori Call v1.0.0-beta.19
+# Kotori Call v1.0.0-beta.20
 
 軽くて、静かな、みんなの巣。[Kotori本体](https://kotoriv2-d2prbtva.manus.space)の通話用アプリだよ。
 友達と軽く話すための、小さくて軽い通話＋画面共有（Discord の通話・画面共有を再現する方向で開発中）。
@@ -8,10 +8,10 @@
 - **Android 9** 対応（HUAWEI MediaPad M5 SHT-W09 / Kirin 960 で動くことを想定）
 - **iPad / iPhone** 対応（SwiftUI、未署名IPA。入れ方は `ios/README.md`）
 - 中身は **Rust**。Windows は `.exe`、Android は `.apk` をビルドする
-- 現在のバージョンは **v1.0.0-beta.19**。配布ファイル名にもバージョンが入る:
-  `kotori-call-v1.0.0-beta.19-windows-x64.exe` /
-  `kotori-call-v1.0.0-beta.19-android-arm64.apk` / `kotori-call-v1.0.0-beta.19-ios.ipa`
-  （GitHub Actions の Artifact 名も同じ形）。アプリ画面にも v1.0.0-beta.19 と表示される
+- 現在のバージョンは **v1.0.0-beta.20**。配布ファイル名にもバージョンが入る:
+  `kotori-call-v1.0.0-beta.20-windows-x64.exe` /
+  `kotori-call-v1.0.0-beta.20-android-arm64.apk` / `kotori-call-v1.0.0-beta.20-ios.ipa`
+  （GitHub Actions の Artifact 名も同じ形）。アプリ画面にも v1.0.0-beta.20 と表示される
 
 ### バージョンの付け方（SemVer）
 
@@ -21,7 +21,7 @@
   （シグナリング形式の変更など）。全員そろえて更新が必要な時
 - **マイナー**（`1.1.0`）: 互換を保ったままの機能追加（TURN対応、ブラウザ版など）
 - **パッチ**（`1.0.1`）: バグ修正のみ
-- **beta**（`1.0.0-beta.19`）: 正式版の前。実機で通話・画面共有の成功が
+- **beta**（`1.0.0-beta.20`）: 正式版の前。実機で通話・画面共有の成功が
   確認できたら beta を外して `1.0.0` にする
 
 バージョンの正は `Cargo.toml` の workspace version。Android の
@@ -201,7 +201,7 @@ Windows 上、または GitHub Actions（`build-windows.yml`）で:
 ```sh
 cargo build --release -p kotori-windows --features audio,screen
 # 生成物: target/release/kotori-call.exe
-# CIでは kotori-call-v1.0.0-beta.19-windows-x64.exe にリネームして配布する
+# CIでは kotori-call-v1.0.0-beta.20-windows-x64.exe にリネームして配布する
 ```
 
 - `audio` feature: マイク/スピーカー（cpal）
@@ -235,7 +235,7 @@ cp "$LIBCXX" android/app/src/main/jniLibs/arm64-v8a/libc++_shared.so
 # 3) APKをビルド
 gradle -p android assembleDebug
 # 生成物: android/app/build/outputs/apk/debug/app-debug.apk
-# CI（scripts/build-android.sh）では kotori-call-v1.0.0-beta.19-android-arm64.apk も作る
+# CI（scripts/build-android.sh）では kotori-call-v1.0.0-beta.20-android-arm64.apk も作る
 ```
 
 注意:

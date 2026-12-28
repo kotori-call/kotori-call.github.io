@@ -73,7 +73,7 @@ android {
         minSdk = 28
         targetSdk = 34
         versionCode = appVersionCode
-        versionName = "1.0.0-beta.19"
+        versionName = "1.0.0-beta.20"
 
         // MediaPad M5 (Kirin 960) は arm64。APKを軽くするため arm64-v8a のみ。
         ndk {

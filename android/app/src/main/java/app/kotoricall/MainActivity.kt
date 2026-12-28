@@ -347,7 +347,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.19"
+            text = "🐦 Kotori Call v1.0.0-beta.20"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -719,6 +719,12 @@ class MainActivity : Activity() {
             ) {
                 clearLocalMessage(MSG_BLUETOOTH)
             }
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            clearLocalMessage(MSG_NOTIFY)
         }
         // Playストア／Tailscaleから戻ってきた時に接続状態へ追従する
         if (::tailscaleLabel.isInitialized && ::tailscaleButton.isInitialized) {
@@ -1427,9 +1433,23 @@ class MainActivity : Activity() {
     }
 
     /** 指定カテゴリ以外を消す（入室成功時に前面サービス警告だけ残す等）。 */
-    private fun clearLocalMessageExcept(category: String) {
-        if (stateLocalMessageCategory != category) {
+    private fun clearLocalMessageExcept(vararg categories: String) {
+        if (stateLocalMessageCategory !in categories) {
             clearLocalMessage()
+        }
+    }
+
+    /** 通知が未許可なら案内を出す（許可済み・対象外OSでは何もしない）。 */
+    private fun showNotifyGuidanceIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            showLocalMessage(
+                MSG_NOTIFY,
+                "⚠ 通知が許可されていないため、通話中の通知は表示されません。ここをタップして設定 > 権限 > 通知 を許可してね",
+                opensSettings = true
+            )
         }
     }
 
@@ -1508,7 +1528,11 @@ class MainActivity : Activity() {
             missing.add(Manifest.permission.POST_NOTIFICATIONS)
             notificationPermissionAsked = true
         }
-        if (missing.isEmpty()) return true
+        if (missing.isEmpty()) {
+            // 前回聞いて拒否済みでも、入室のたびに案内は出し直す。
+            showNotifyGuidanceIfNeeded()
+            return true
+        }
         requestPermissions(missing.toTypedArray(), REQ_CALL_PERMISSIONS)
         return false
     }
@@ -1761,7 +1785,7 @@ class MainActivity : Activity() {
         joinCancelRequested = false
         // 前回の接続失敗・Bluetooth等の警告は新しい入室では古い表示。
         // 前面サービス警告だけは、この入室でもまだ有効な可能性があるので残す。
-        clearLocalMessageExcept(MSG_FOREGROUND)
+        clearLocalMessageExcept(MSG_FOREGROUND, MSG_NOTIFY)
         savedServer = serverUrl
         savedRoom = roomCode
         // 再生成時の引き取り用には入力そのもの（空欄は空欄）を残す。
@@ -1810,9 +1834,9 @@ class MainActivity : Activity() {
                 }
                 joined = ok
                 if (ok) {
-                    // 前面サービスの開始失敗警告は入室成功で消さない。
+                    // 前面サービス・通知の警告は入室成功で消さない。
                     // それ以外（前回の Bluetooth・共有等）は古い表示なので消す。
-                    clearLocalMessageExcept(MSG_FOREGROUND)
+                    clearLocalMessageExcept(MSG_FOREGROUND, MSG_NOTIFY)
                     roomCodeLabel.text = roomCode
                     pendingRestoreServer = null
                     pendingRestoreCode = null
@@ -2016,16 +2040,7 @@ class MainActivity : Activity() {
                 // 許可が下りたら前回のマイクエラー表示は消す。
                 clearLocalMessage(MSG_MIC)
                 // 通知だけ拒否されても通話は始める（通知が出ない旨だけ伝える）。
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-                    PackageManager.PERMISSION_GRANTED
-                ) {
-                    showLocalMessage(
-                        MSG_NOTIFY,
-                        "⚠ 通知が許可されていないため、通話中の通知は表示されません。ここをタップして設定 > 権限 > 通知 を許可してね",
-                        opensSettings = true
-                    )
-                }
+                showNotifyGuidanceIfNeeded()
                 if (create) {
                     createRoom()
                 } else {

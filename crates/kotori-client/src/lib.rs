@@ -338,6 +338,8 @@ struct PeerNotify {
     ice_failed: mpsc::Sender<PeerId>,
     connected: mpsc::Sender<PeerId>,
     disconnected: mpsc::Sender<PeerId>,
+    /// 相手から PLI/FIR（キーフレーム要求）を受けた通知。
+    keyframe_requested: mpsc::Sender<PeerId>,
 }
 
 /// PCM バッファへ上限付きで積む。超えたら古いサンプルを捨てる
@@ -617,10 +619,12 @@ async fn run_actor(
         let (failed_tx, mut failed_rx) = mpsc::channel::<PeerId>(64);
         let (connected_tx, mut connected_rx) = mpsc::channel::<PeerId>(64);
         let (disconnected_tx, mut disconnected_rx) = mpsc::channel::<PeerId>(64);
+        let (keyframe_tx, mut keyframe_rx) = mpsc::channel::<PeerId>(64);
         let notify = PeerNotify {
             ice_failed: failed_tx,
             connected: connected_tx,
             disconnected: disconnected_tx,
+            keyframe_requested: keyframe_tx,
         };
         // 半開き検出・ゲート同期用の定期 tick。
         let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -726,6 +730,21 @@ async fn run_actor(
                     }
                     let mut suppress_error_action = false;
                     if let ServerMessage::Error { code, message } = &msg {
+                        // 前回エピソードの room_full タイマーが、安定入室
+                        // （150秒以上）を挟んで残っていたら新規エピソード
+                        // として張り直す（古いタイマーで即 Terminal に
+                        // して再試行なし切断にしない）。
+                        if code == "room_full" {
+                            if let (Some(since), Some(joined_at)) =
+                                (room_full_since, last_joined_at)
+                            {
+                                if since < joined_at
+                                    && joined_at.elapsed() >= ROOM_FULL_RETRY_WINDOW
+                                {
+                                    room_full_since = None;
+                                }
+                            }
+                        }
                         match error_disposition(
                             code,
                             joined_tx.is_some(),
@@ -796,6 +815,13 @@ async fn run_actor(
                         peer.write_error_reported = false;
                         peer.disconnected_since = None;
                         peer.restart_due = false;
+                    }
+                }
+                Some(_peer_id) = keyframe_rx.recv() => {
+                    // PLI/FIR: 共有中なら保持フレームを IDR で送り直す
+                    // （tick の keepalive が間隔を待たずに送る）。
+                    if sharing {
+                        screen_keyframe_needed = true;
                     }
                 }
                 Some(peer_id) = disconnected_rx.recv() => {
@@ -1475,9 +1501,41 @@ async fn create_peer(
     pc.add_track(audio_track.clone() as Arc<dyn TrackLocal + Send + Sync>)
         .await
         .map_err(|e| e.to_string())?;
-    pc.add_track(video_track.clone() as Arc<dyn TrackLocal + Send + Sync>)
+    let video_sender = pc
+        .add_track(video_track.clone() as Arc<dyn TrackLocal + Send + Sync>)
         .await
         .map_err(|e| e.to_string())?;
+    // 相手の PLI/FIR（映像が壊れた時のキーフレーム要求）を受けたら
+    // メインループへ通知し、保持フレームを IDR で送り直させる。
+    // 受けないと定期 IDR（約2秒）まで相手の画面が復旧しない。
+    {
+        let keyframe_requested = notify.keyframe_requested.clone();
+        let id = peer_id.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((packets, _)) = video_sender.read_rtcp().await else {
+                    break;
+                };
+                let wanted = packets.iter().any(|packet| {
+                    packet
+                        .as_any()
+                        .downcast_ref::<
+                            rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication,
+                        >()
+                        .is_some()
+                        || packet
+                            .as_any()
+                            .downcast_ref::<
+                                rtcp::payload_feedbacks::full_intra_request::FullIntraRequest,
+                            >()
+                            .is_some()
+                });
+                if wanted {
+                    let _ = keyframe_requested.try_send(id.clone());
+                }
+            }
+        });
+    }
 
     let ice_tx = ice_tx.clone();
     let to = peer_id.clone();
@@ -1872,10 +1930,12 @@ mod tests {
         let (failed_tx, _failed_rx) = mpsc::channel(16);
         let (connected_tx, _connected_rx) = mpsc::channel(16);
         let (disconnected_tx, _disconnected_rx) = mpsc::channel(16);
+        let (keyframe_tx, _keyframe_rx) = mpsc::channel::<PeerId>(16);
         let notify = PeerNotify {
             ice_failed: failed_tx,
             connected: connected_tx,
             disconnected: disconnected_tx,
+            keyframe_requested: keyframe_tx,
         };
         let (event_tx, _event_rx) = mpsc::channel(16);
         create_peer(

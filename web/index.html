@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.19 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.20 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -71,7 +71,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.19</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.20</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -667,7 +667,13 @@ class MqttSignaling{
     // 表示名は初回 presence で確定させる（途中で変えて別人になりすませない）
     const fixedName=known?known.info.display_name:name;
     const peer={peer_id:peerId,display_name:fixedName,muted:!!p.peer.muted,sharing:!!p.peer.sharing};
-    this.peers.set(peerId,{info:peer,lastSeen:Date.now(),joinedAtMs:known?known.joinedAtMs:joinedAt});
+    // retained は ts の古さ分だけ lastSeen を過去へ寄せる（異常終了の
+    // 残りが15秒間 fresh 扱いで席を塞がないように。実在者は
+    // heartbeat で即 fresh 化する。ネイティブ版と同じ）。
+    var lastSeen=Date.now();
+    if(retain&&typeof p.ts==="number")
+      lastSeen-=Math.max(0,Date.now()-p.ts*1000);
+    this.peers.set(peerId,{info:peer,lastSeen:lastSeen,joinedAtMs:known?known.joinedAtMs:joinedAt});
     // チャット受信: peer ごとに seq で重複を弾く。初回 presence は
     // 基準 seq の記録だけで表示しない（入室前から retained に残って
     // いた古い文を再表示しないため）。以降 seq が進んだ分だけ表示。
@@ -729,10 +735,14 @@ class MqttSignaling{
   }
   // 着席7人（claim順先頭）と通知済み集合を突き合わせ、昇格・降格を通知する。
   myRank(others){
-    var self=this;
+    // claim を3秒バケットに丸め、同バケット内は peer_id 順。
+    // 「3秒以内は同着」の窓方式は推移的でなく循環するため
+    // （t / t+2.5秒 / t+5秒 で全員残る／全員出る）、バケット＋
+    // peer_id の辞書式順序で全員が同じ全順序になる。ネイティブと同じ。
+    var myBucket=Math.floor(this.joinedAtMs/3000), self=this;
     return others.filter(function(e){
-      return e[1]<self.joinedAtMs-3000||
-        (Math.abs(e[1]-self.joinedAtMs)<=3000&&e[0]<self.myId);
+      var b=Math.floor(e[1]/3000);
+      return b<myBucket||(b===myBucket&&e[0]<self.myId);
     }).length;
   }
   syncNotified(){
@@ -765,6 +775,18 @@ class MqttSignaling{
         self.pending=rest;
       }
     });
+    // 待機・降格中に保留したチャットは、相手（または自分）が着席に
+    // 戻ったら表示する。保留したまま再接続時に古い文を新着として
+    // 出さない（ネイティブ版の昇格時flushと統一）。
+    if(this.pendingChats.length){
+      var keep=[];
+      for(var i=0;i<this.pendingChats.length;i++){
+        var c=this.pendingChats[i];
+        if(seatedSet.has(c.peerId))this.queueChat(c.peerId,c.name,c.text);
+        else keep.push(c);
+      }
+      this.pendingChats=keep;
+    }
     // 待機者の到着・退出だけでも表示を更新する（着席者の入退室が
     // 起きるまで古いままにしない）。
     var sig=this.waitingNames().join("\u0001");
@@ -777,7 +799,11 @@ class MqttSignaling{
     if(!this.joined)return [];
     var self=this;
     var others=this.freshOthers();
-    if(this.myRank(others)>=MAX_PEERS)return ["自分"];
+    if(this.myRank(others)>=MAX_PEERS)
+      return ["自分"].concat(others.slice(MAX_PEERS).map(function(e){
+        var entry=self.peers.get(e[0]);
+        return entry?entry.info.display_name:"相手";
+      }));
     return others.slice(MAX_PEERS-1).map(function(e){
       var entry=self.peers.get(e[0]);
       return entry?entry.info.display_name:"相手";
@@ -787,16 +813,15 @@ class MqttSignaling{
     return [...this.peers.values()]
       .filter(e=>Date.now()-e.lastSeen<=15000)
       .map(e=>[e.info.peer_id,e.joinedAtMs])
-      .sort(function(a,b){var d=a[1]-b[1];
-        // 時計ずれ補正の偏り（秒精度ts＋遅延）で同時claimが両方残らないよう
-        // 3秒以内は同着としてpeer_idで順位を決める（ネイティブ版と同じ）
-        if(Math.abs(d)<=3000)return a[0]<b[0]?-1:1;
-        return d;});
+      .sort(function(a,b){
+        // 順位は myRank と同じ3秒バケット＋peer_id順（ネイティブ版と同じ）
+        var d=Math.floor(a[1]/3000)-Math.floor(b[1]/3000);
+        if(d)return d;
+        return a[0]<b[0]?-1:(a[0]>b[0]?1:0);});
   }
   shouldEvict(others){
     if(others.length<MAX_PEERS)return false;
-    const rank=others.filter(([id,j])=>j<this.joinedAtMs-3000||(Math.abs(j-this.joinedAtMs)<=3000&&id<this.myId)).length;
-    return rank>=MAX_PEERS;
+    return this.myRank(others)>=MAX_PEERS;
   }
   tick(){
     const now=Date.now();
@@ -1238,11 +1263,18 @@ function sendChatText(text){
   // 着席者（sig.notified）で見る（待機・残像だけでは届かないため）。
   var participantCount=(state.sig.notified?state.sig.notified.size:state.peers.size);
   if(participantCount===0){
-    notice("相手がまだいないので届かないよ");
+    // 自分が満員待機・降格中なら「相手がいない」ではない
+    if(state.sig.myRank&&state.sig.myRank(state.sig.freshOthers())>=8)
+      notice("満員で待機中だよ。席が空いて入室できたら送ってね");
+    else
+      notice("相手がまだいないので届かないよ");
     return false;
   }
   // リアクション連打等で presence publish を連発しない（300ms間引き）
-  if(Date.now()-lastChatSentAt<300)return false;
+  if(Date.now()-lastChatSentAt<300){
+    notice("少し待って送ってね");
+    return false;
+  }
   if(!state.sig.sendChat(cleaned)){
     notice("いまは接続が切れてるよ。再接続したら送ってね");
     return false;
@@ -1460,6 +1492,8 @@ function checkIceWatchdog(peer){
 // createPeer が offerer なら新しい offer を送る。音量設定は引き継ぐ。
 async function recreatePeerConnection(peer){
   var id=peer.info.peer_id, volume=peer.volume;
+  // 作り直しで restart 回数上限・60秒待ちを回避しないよう引き継ぐ
+  var restartAttempts=peer.restartAttempts, lastRestartAt=peer.lastRestartAt;
   if(state.peers.get(id)!==peer||!state.sig)return;
   var entry=state.sig.peers.get(id);
   if(!entry)return; // 相手がもういない
@@ -1467,6 +1501,10 @@ async function recreatePeerConnection(peer){
   removePeer(id);
   try{
     var created=await createPeer(info);
+    if(created){
+      created.restartAttempts=restartAttempts;
+      created.lastRestartAt=lastRestartAt;
+    }
     if(created&&volume!==undefined&&volume!==null){
       created.volume=volume;
       try{if(created.audioEl)created.audioEl.volume=volume;}catch(e){}
@@ -2375,7 +2413,9 @@ $("share").onclick=async()=>{
     finishStarting();
     if(gen!==state.connectGen)return; // 退出済みなら古い結果は表示しない
     if(e&&e.name==="NotAllowedError")
-      notice("画面共有はキャンセルされたか、許可されなかったよ。共有するには許可してね",true);
+      notice("画面共有はキャンセルされたか、許可されなかったよ。共有するには、もう一度押して共有する画面を選んで許可してね。ブラウザの設定で画面共有がブロックされている場合は、アドレスバーのサイト設定から許可してね",true);
+    else if(e&&(e.name==="NotReadableError"||e.name==="NotFoundError"))
+      notice("画面共有を始められなかったよ。他のアプリが画面を使っていないか確認して、もう一度試してね",true);
     else if(e&&e.name==="AbortError")
       notice("画面共有はキャンセルしたよ。共有したくなったらもう一度押してね",true);
     else if(e&&(e.name==="NotSupportedError"||/not supported/i.test(e.message||"")))

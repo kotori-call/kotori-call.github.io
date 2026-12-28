@@ -404,14 +404,15 @@ fn should_self_evict(my_id: &str, my_joined_at_ms: u64, others: &[(PeerId, u64)]
     }
     // 時計ずれ補正は秒精度の ts と受信遅延の分だけ相手の claim を
     // 後ろへ寄せるため、同時 claim の双方が「相手が後着」と判定して
-    // 9人残ることがある。3秒以内は同着として peer_id で順位を決める
-    // （全員が同じ結論になる）。旧クライアントの 0 は同着範囲外。
+    // 9人残ることがある。claim を3秒バケットに丸め、同バケット内は
+    // peer_id で順位を決める。「3秒以内は同着」という窓方式は推移的で
+    // なく（t / t+2.5秒 / t+5秒 の3人で循環し全員残る／全員出る）、
+    // バケット＋peer_id の辞書式順序なら全員が同じ全順序になる。
+    // ブラウザ版と同じ定義。旧クライアントの 0 は最古バケット。
+    let my_key = (my_joined_at_ms / 3000, my_id);
     let rank = others
         .iter()
-        .filter(|(id, joined)| {
-            *joined + 3000 < my_joined_at_ms
-                || (joined.abs_diff(my_joined_at_ms) <= 3000 && id.as_str() < my_id)
-        })
+        .filter(|(id, joined)| (*joined / 3000, id.as_str()) < my_key)
         .count();
     rank >= MAX_PEERS_PER_ROOM
 }
@@ -715,7 +716,8 @@ async fn run_mqtt(
                 .filter(|e| e.last_seen.elapsed() <= CAPACITY_FRESH)
                 .map(|e| (e.info.peer_id.clone(), e.joined_at_ms))
                 .collect();
-            others.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+            // 順位は should_self_evict と同じ3秒バケット＋peer_id順。
+            others.sort_by(|a, b| (a.1 / 3000, &a.0).cmp(&(b.1 / 3000, &b.0)));
             others
         }};
     }
@@ -955,10 +957,23 @@ async fn run_mqtt(
                                 // claim 時刻は初回を固定する（後から早めて
                                 // 他人を後着扱いにできないように）。
                                 let known = peers.get(&peer_id).map(|e| {
-                                    (e.info.clone(), e.joined_at_ms, e.last_chat_seq)
+                                    (
+                                        e.info.clone(),
+                                        e.joined_at_ms,
+                                        e.last_chat_seq,
+                                        e.last_seen.elapsed() > PRESENCE_STALE,
+                                    )
                                 });
+                                // stale 除外中に戻ってきた既知ピアは、
+                                // Joined 一覧に入っていない可能性があるため
+                                // 新規として PeerJoined を出し直す（session
+                                // 側で既知なら重複は吸収される）。
+                                let is_new_peer = known
+                                    .as_ref()
+                                    .map(|(_, _, _, stale)| *stale)
+                                    .unwrap_or(true);
                                 let joined_at_ms =
-                                    known.as_ref().map(|(_, j, _)| *j).unwrap_or(claimed_at);
+                                    known.as_ref().map(|(_, j, _, _)| *j).unwrap_or(claimed_at);
                                 // チャットは seq の増加時だけ発行する。初回
                                 // presence の古い chat は基準記録のみ。
                                 // 入室確定前（claim 再確認中）に増えた分は
@@ -966,19 +981,31 @@ async fn run_mqtt(
                                 // ログだけ残らないように）。
                                 let (last_chat_seq, chat_texts) = chat_emissions(
                                     known.is_none(),
-                                    known.as_ref().map(|(_, _, seq)| *seq).unwrap_or(0),
+                                    known.as_ref().map(|(_, _, seq, _)| *seq).unwrap_or(0),
                                     presence.chat.as_ref(),
                                     &presence.chats,
                                 );
+                                // retained は ts の古さ分だけ last_seen を
+                                // 過去へ寄せる。受信時刻基準だと異常終了の
+                                // 残り（最大90秒前）が15秒間 fresh 扱いで
+                                // 席を塞ぐ。実在者は heartbeat で即 fresh 化。
+                                let last_seen = if retain {
+                                    let age = now_secs().saturating_sub(presence.ts);
+                                    Instant::now()
+                                        .checked_sub(Duration::from_secs(age))
+                                        .unwrap_or_else(Instant::now)
+                                } else {
+                                    Instant::now()
+                                };
                                 peers.insert(peer_id.clone(), PeerEntry {
                                     info: peer.clone(),
-                                    last_seen: Instant::now(),
+                                    last_seen,
                                     joined_at_ms,
                                     last_chat_seq,
                                 });
                                 if joined {
                                     match known {
-                                        None => {
+                                        _ if is_new_peer => {
                                             if !emit(&in_tx, ServerMessage::PeerJoined { peer: peer.clone() }) {
                                                 break 'run;
                                             }
@@ -994,7 +1021,7 @@ async fn run_mqtt(
                                             }
                                             pending_signals = rest;
                                         }
-                                        Some((old, _, _))
+                                        Some((old, _, _, _))
                                             if (old.muted != peer.muted
                                                 || old.sharing != peer.sharing)
                                                 && !emit(&in_tx, ServerMessage::PeerState {
@@ -1434,6 +1461,24 @@ mod tests {
             .collect();
         others.push(("p-new".into(), 200_000));
         assert!(!should_self_evict("p-old", 0, &others));
+        // 循環ケース: claim が t / t+2.5秒 / t+5秒 で peer_id が逆順でも
+        // 退出するのはちょうど後着の分だけ（窓方式では全員残った）。
+        let mut crowd: Vec<(PeerId, u64)> = (0..6)
+            .map(|i| (format!("p-{i}"), 10_000 + i as u64 * 10_000))
+            .collect();
+        crowd.push(("p-c".into(), 100_000));
+        crowd.push(("p-b".into(), 102_500));
+        crowd.push(("p-a".into(), 105_000));
+        let evicting: Vec<&str> = crowd
+            .iter()
+            .filter(|(id, joined)| {
+                let others: Vec<(PeerId, u64)> =
+                    crowd.iter().filter(|(o, _)| o != id).cloned().collect();
+                should_self_evict(id, *joined, &others)
+            })
+            .map(|(id, _)| id.as_str())
+            .collect();
+        assert_eq!(evicting, vec!["p-a"]);
         assert!(should_self_evict(
             "p-new",
             200_000,

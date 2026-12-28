@@ -272,7 +272,7 @@ pub struct CaptureRequest {
     /// 開始時点の共有世代の値。送出時点で読み直すと停止／切替後に
     /// 旧スレッドの保持フレームへ新世代が付いてしまうため値で持つ。
     pub epoch: u64,
-    /// 共有するモニタ（`list_displays` の index。範囲外なら先頭へ戻す）。
+    /// 共有するモニタ（`list_displays` の index。範囲外はエラー）。
     pub display_index: usize,
     /// 静止画面の再送要求フラグ（通話側と共有。立てると保持フレームを送り直す）。
     pub resend: Arc<AtomicBool>,
@@ -284,11 +284,11 @@ fn open_capturer(display_index: usize) -> Result<(scrap::Capturer, u32, u32, (i3
     if displays.is_empty() {
         return Err("画面を取得できませんでした: モニタが見つかりません".into());
     }
-    let index = if display_index < displays.len() {
-        display_index
-    } else {
-        0
-    };
+    // 選択モニタが外れていたら別モニタを無断で共有しない。
+    if display_index >= displays.len() {
+        return Err("選択したモニタが見つかりません。モニタを選び直して共有してね".into());
+    }
+    let index = display_index;
     let (width, height) = (
         displays[index].width() as u32,
         displays[index].height() as u32,

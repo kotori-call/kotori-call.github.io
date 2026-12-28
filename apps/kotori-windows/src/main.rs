@@ -1384,6 +1384,11 @@ fn spawn_call_thread(
                                     let _ = event_tx.send(UiEvent::Disconnected(Some(
                                         "接続をキャンセルしました".into(),
                                     )));
+                                } else {
+                                    // 切断通知がキュー溢れで落ちて UI が
+                                    // 入室中のまま詰んだ場合の救済。UI 側
+                                    // ガードが理由表示の上書きを防ぐ。
+                                    let _ = event_tx.send(UiEvent::Disconnected(None));
                                 }
                             }
                             Some(UiCommand::SetMuted(m)) => {
@@ -1481,11 +1486,9 @@ fn spawn_call_thread(
                                         // 退出直後（handle無し）の送信で
                                         // 「退出しました」表示を上書きしない。
                                         if let Some(text) = other {
+                                            // Status は送らない（退出／切断理由の
+                                            // 表示を上書きしてしまうため）。
                                             let _ = event_tx.send(UiEvent::ChatFailed(text, restore));
-                                            let _ = event_tx.send(UiEvent::Status(
-                                                "チャットを送れませんでした（部屋に入ってから送ってね）"
-                                                    .into(),
-                                            ));
                                         }
                                     }
                                 }

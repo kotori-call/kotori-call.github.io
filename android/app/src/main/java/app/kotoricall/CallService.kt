@@ -164,6 +164,12 @@ class CallService : Service() {
                 }
             }
             ACTION_START_SHARE -> {
+                // 同意画面の間に切断・退出していたら共有を始めない
+                // （MainActivity 側の確認後に状態が変わる競合対策）。
+                if (!NativeBridge.isJoined()) {
+                    failShare("⚠ 部屋に入っていないため画面共有を始めませんでした")
+                    return START_NOT_STICKY
+                }
                 isShareStarting = true
                 // Android 14+ では getMediaProjection より前に前面サービス化が必要。
                 // 共有中は microphone に mediaProjection を追加する。
