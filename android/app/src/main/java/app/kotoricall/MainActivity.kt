@@ -324,7 +324,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.10"
+            text = "🐦 Kotori Call v1.0.0-beta.11"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -1293,6 +1293,14 @@ class MainActivity : Activity() {
             toast("入室してから送ってね")
             return false
         }
+        // 相手がまだいない間のチャット／リアクションは後入り者にも
+        // 届かないので、送らずに入力を残して知らせる。再接続中は
+        // 参加者一覧が保持され、保留分が再入室後に届くので塞がない。
+        val statusText = NativeBridge.statusText() ?: ""
+        if (parsePeers(statusText).isEmpty() && !statusText.contains("再接続")) {
+            toast("相手がまだいないので届かないよ")
+            return false
+        }
         if (text.codePointCount(0, text.length) > 200) {
             toast("チャットは200文字までだよ。短くして送ってね")
             return false
@@ -1479,19 +1487,52 @@ class MainActivity : Activity() {
      * 表示名を確定する。空欄は「テスト」、32文字超は null（エラー表示済み）。
      * 招待情報を上書きする前に呼ぶこと（失敗で前の招待を消さないため）。
      */
-    /** 表示名入力から制御文字・双方向制御文字を除いたもの（空欄は空のまま）。 */
-    private fun cleanedDisplayNameInput(): String =
-        nameInput.text.toString().filter { c ->
-            c.code >= 0x20 && c.code !in 0x7F..0x9F &&
-                c != '\u200E' && c != '\u200F' &&
-                c !in '\u202A'..'\u202E' && c !in '\u2066'..'\u2069'
-        }.trim()
+    /**
+     * 表示名入力から制御文字・ゼロ幅／書式文字（Cf系）を除いたもの
+     * （空欄は空のまま）。Rust 側 validate_display_name の除去範囲と
+     * 揃える。ゼロ幅文字だけの名前は除去後に空になり「テスト」になる。
+     * 補助平面の書式文字（タグ文字等）も落とせるようコードポイント単位で見る。
+     */
+    private fun cleanedDisplayNameInput(): String {
+        val raw = nameInput.text.toString()
+        val cleaned = StringBuilder(raw.length)
+        var index = 0
+        while (index < raw.length) {
+            val codePoint = Character.codePointAt(raw, index)
+            if (!isDisplayNameFormatChar(codePoint)) {
+                cleaned.appendCodePoint(codePoint)
+            }
+            index += Character.charCount(codePoint)
+        }
+        return cleaned.toString().trim()
+    }
+
+    /** 制御文字・ゼロ幅／書式文字（Cf系）か。Rust 側 is_format_character と同じ範囲。 */
+    private fun isDisplayNameFormatChar(codePoint: Int): Boolean =
+        codePoint < 0x20 || codePoint in 0x7F..0x9F ||
+            codePoint == 0x00AD ||
+            codePoint in 0x0600..0x0605 || codePoint == 0x061C ||
+            codePoint == 0x06DD || codePoint == 0x070F ||
+            codePoint in 0x0890..0x0891 || codePoint == 0x08E2 ||
+            codePoint == 0x180E ||
+            codePoint in 0x200B..0x200F ||
+            codePoint in 0x202A..0x202E ||
+            codePoint in 0x2060..0x2064 ||
+            codePoint in 0x2066..0x206F ||
+            codePoint == 0xFEFF ||
+            codePoint in 0xFFF9..0xFFFB ||
+            codePoint == 0x110BD || codePoint == 0x110CD ||
+            codePoint in 0x13430..0x1343F ||
+            codePoint in 0x1BCA0..0x1BCA3 ||
+            codePoint in 0x1D173..0x1D17A ||
+            codePoint == 0xE0001 ||
+            codePoint in 0xE0020..0xE007F
 
     private fun validatedDisplayName(): String? {
-        // 制御文字・双方向制御文字は Rust 側（validate_display_name）でも
+        // 制御文字・ゼロ幅／書式文字は Rust 側（validate_display_name）でも
         // 除去されるが、自分の画面の参加者表示は入力そのまま出るため
         // ここでも除去して揃える。除去後に空なら「テスト」になる
-        // （制御文字だけの名前で入室が無言で失敗するのを防ぐ）。
+        // （ゼロ幅文字だけの名前で入室が無言で失敗するのを防ぐ）。
         val name = cleanedDisplayNameInput().ifEmpty { "テスト" }
         if (name.codePointCount(0, name.length) > 32) {
             showLocalMessage(

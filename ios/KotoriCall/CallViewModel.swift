@@ -120,7 +120,19 @@ final class CallViewModel: ObservableObject {
             message = "チャットは200文字までだよ。短くして送ってね"
             return false
         }
-        guard isInRoom, NativeBridge.sendChat(cleaned) else {
+        guard isInRoom else {
+            message = "チャットを送れなかったよ。接続を確認してもう一度試してね"
+            return false
+        }
+        // 相手がまだいない間のチャット／リアクションは後入り者にも
+        // 届かないので、送らずに入力を残して知らせる。再接続中は
+        // 参加者一覧が保持され、保留分が再入室後に届くので塞がない。
+        let currentStatus = NativeBridge.statusText
+        if parsePeers(currentStatus).isEmpty && !currentStatus.contains("再接続") {
+            message = "相手がまだいないので届かないよ"
+            return false
+        }
+        guard NativeBridge.sendChat(cleaned) else {
             message = "チャットを送れなかったよ。接続を確認してもう一度試してね"
             return false
         }
@@ -206,16 +218,26 @@ final class CallViewModel: ObservableObject {
         return result
     }
 
-    /// 表示名から制御文字・双方向制御文字を除く（Rust 側
-    /// validate_display_name と同じ除去。自分の画面の参加者表示は
-    /// 入力そのまま出るため、ここでも除去して揃える）。
+    /// 表示名から制御文字・ゼロ幅／書式文字（Cf系）を除く（Rust 側
+    /// validate_display_name と同じ除去範囲。自分の画面の参加者表示は
+    /// 入力そのまま出るため、ここでも除去して揃える。ゼロ幅文字だけの
+    /// 名前は除去後に空になり「テスト」になる）。
     static func cleanedDisplayName(_ raw: String) -> String {
         let cleaned = raw.unicodeScalars.filter { scalar in
-            !(scalar.value < 0x20
-                || (scalar.value >= 0x7F && scalar.value <= 0x9F)
-                || scalar.value == 0x200E || scalar.value == 0x200F
-                || (scalar.value >= 0x202A && scalar.value <= 0x202E)
-                || (scalar.value >= 0x2066 && scalar.value <= 0x2069))
+            switch scalar.value {
+            case 0x00AD, 0x0600...0x0605, 0x061C, 0x06DD, 0x070F,
+                0x0890...0x0891, 0x08E2, 0x180E,
+                0x200B...0x200F, 0x202A...0x202E,
+                0x2060...0x2064, 0x2066...0x206F,
+                0xFEFF, 0xFFF9...0xFFFB,
+                0x110BD, 0x110CD, 0x13430...0x1343F,
+                0x1BCA0...0x1BCA3, 0x1D173...0x1D17A,
+                0xE0001, 0xE0020...0xE007F:
+                return false
+            default:
+                return !(scalar.value < 0x20
+                    || (scalar.value >= 0x7F && scalar.value <= 0x9F))
+            }
         }
         return String(String.UnicodeScalarView(cleaned))
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -261,7 +283,7 @@ final class CallViewModel: ObservableObject {
     func join(createdRoom: Bool = false) {
         // 接続中・退出中・入室中の二重入室を止める（join/leave 直列化）。
         guard !isInRoom, !isConnecting, !isLeaving else { return }
-        // 制御文字だけの名前は除去後に空となり「テスト」になる
+        // ゼロ幅文字だけの名前は除去後に空となり「テスト」になる
         // （入室が無言で失敗するのを防ぐ）。
         let trimmedName = Self.cleanedDisplayName(displayName)
         let name = trimmedName.isEmpty ? "テスト" : trimmedName

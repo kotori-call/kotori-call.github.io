@@ -414,17 +414,76 @@ fn push_pending_chat(pending: &mut VecDeque<String>, text: String) -> bool {
     dropped_oldest
 }
 
-/// 保留チャットを輸送キューへ渡せるだけ渡す。渡せた分だけ
-/// [`CallEvent::ChatSent`] を出す。輸送キュー満杯・切断中は
-/// 残りを保持し、tick／再入室時に送り直す（黙って落とさない）。
+/// チャット送信のバースト上限（通）。受信側（kotori-core の
+/// チャット受信レート制限）と同じ値に揃える。
+const CHAT_SEND_BURST: u64 = 8;
+/// チャット送信トークン1通分の回復時間。受信側と同じ400ms。
+const CHAT_SEND_REFILL: Duration = Duration::from_millis(400);
+
+/// チャット送信ペーシング用のトークンバケット。容量
+/// [`CHAT_SEND_BURST`] 通、[`CHAT_SEND_REFILL`] で1通分回復する。
+/// 再接続中の保留分やリアクション連打を一斉に流すと、受信側の
+/// レート制限（同じバースト8通＋400ms回復）で9通目以降が表示されず
+/// 消えてしまうため、送信側でも同じペースに均す。残量は受信側と
+/// 同じく「マイクロ秒換算の残り時間」として整数で持つ
+/// （1通 = 400_000、満タン = 3_200_000）。
+#[derive(Debug)]
+struct ChatSendPacer {
+    /// 残りトークン量（マイクロ秒換算）。
+    credit_us: u64,
+    updated_at: Instant,
+}
+
+impl ChatSendPacer {
+    fn new(now: Instant) -> Self {
+        Self {
+            credit_us: CHAT_SEND_BURST * CHAT_SEND_REFILL.as_micros() as u64,
+            updated_at: now,
+        }
+    }
+
+    /// 経過時間分を回復させ、1通分以上の残量があるか返す（消費はしない）。
+    /// 輸送キュー満杯で送れなかった時にトークンだけ減らさないため、
+    /// 消費は実際に送れた後の [`ChatSendPacer::consume`] で行う。
+    fn has_token(&mut self, now: Instant) -> bool {
+        let cost = CHAT_SEND_REFILL.as_micros() as u64;
+        let capacity = CHAT_SEND_BURST * cost;
+        // 時計が巻き戻ることはないが、duration_since の panic を避ける。
+        let elapsed_us = now
+            .checked_duration_since(self.updated_at)
+            .map(|d| d.as_micros().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        self.credit_us = self.credit_us.saturating_add(elapsed_us).min(capacity);
+        self.updated_at = now;
+        self.credit_us >= cost
+    }
+
+    /// 1通分を消費する。[`ChatSendPacer::has_token`] が true の後に呼ぶこと。
+    fn consume(&mut self) {
+        self.credit_us = self
+            .credit_us
+            .saturating_sub(CHAT_SEND_REFILL.as_micros() as u64);
+    }
+}
+
+/// 保留チャットを送信ペーシング（バースト8通＋400msで1通回復）の
+/// 範囲で輸送キューへ渡す。渡せた分だけ [`CallEvent::ChatSent`] を
+/// 出す。ペーシング待ち・輸送キュー満杯・切断中は残りを保持し、
+/// tick／再入室時に送り直す（黙って落とさない）。
 fn flush_pending_chats(
     pending: &mut VecDeque<String>,
+    pacer: &mut ChatSendPacer,
     out_tx: &mpsc::Sender<ClientMessage>,
     events: &mpsc::Sender<CallEvent>,
+    now: Instant,
 ) {
     while let Some(text) = pending.front() {
+        if !pacer.has_token(now) {
+            break;
+        }
         match out_tx.try_send(ClientMessage::Chat { text: text.clone() }) {
             Ok(()) => {
+                pacer.consume();
                 let text = pending.pop_front().unwrap();
                 let _ = events.try_send(CallEvent::ChatSent(text));
             }
@@ -505,6 +564,9 @@ async fn run_actor(
     let mut terminal_reason: Option<String> = None;
     // 再接続中・入室確定前に送られたチャット（入室後にまとめて送る）。
     let mut pending_chats: VecDeque<String> = VecDeque::new();
+    // チャット送信ペーシング。再接続をまたいで保持し、保留分の一斉
+    // 投入で受信側レート制限に落とされないようにする。
+    let mut chat_pacer = ChatSendPacer::new(Instant::now());
 
     // 切断したら同じ部屋へ自動で再入室する（Wi-Fi の瞬断対策）。
     'reconnect: loop {
@@ -641,7 +703,7 @@ async fn run_actor(
                         }
                         // 再接続中・入室確定前に送られたチャットを届ける。
                         // 輸送キューが満杯なら残りは tick で送り直す。
-                        flush_pending_chats(&mut pending_chats, &out_tx, &events);
+                        flush_pending_chats(&mut pending_chats, &mut chat_pacer, &out_tx, &events, Instant::now());
                     }
                     let mut suppress_error_action = false;
                     if let ServerMessage::Error { code, message } = &msg {
@@ -735,9 +797,9 @@ async fn run_actor(
                     }
                 }
                 _ = tick.tick() => {
-                    // 輸送キュー満杯で残っていたチャットの送り直し。
+                    // 輸送キュー満杯・ペーシング待ちで残っていたチャットの送り直し。
                     if session.is_joined() {
-                        flush_pending_chats(&mut pending_chats, &out_tx, &events);
+                        flush_pending_chats(&mut pending_chats, &mut chat_pacer, &out_tx, &events, Instant::now());
                     }
                     // ICE restart が必要なピアを処理する:
                     // - Failed 通知済み
@@ -924,7 +986,7 @@ async fn run_actor(
                             let dropped = push_pending_chat(&mut pending_chats, text);
                             report_dropped_pending_chat(&events, dropped);
                             if session.is_joined() {
-                                flush_pending_chats(&mut pending_chats, &out_tx, &events);
+                                flush_pending_chats(&mut pending_chats, &mut chat_pacer, &out_tx, &events, Instant::now());
                             }
                         }
                         Some(Command::Leave) | None => {
@@ -1960,11 +2022,13 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::channel::<CallEvent>(4);
         out_tx.try_send(ClientMessage::Ping).unwrap();
         let mut pending = VecDeque::from(["1".to_string(), "2".to_string()]);
-        flush_pending_chats(&mut pending, &out_tx, &event_tx);
+        let start = Instant::now();
+        let mut pacer = ChatSendPacer::new(start);
+        flush_pending_chats(&mut pending, &mut pacer, &out_tx, &event_tx, start);
         assert_eq!(pending.len(), 2);
         assert!(event_rx.try_recv().is_err());
         assert!(matches!(out_rx.try_recv(), Ok(ClientMessage::Ping)));
-        flush_pending_chats(&mut pending, &out_tx, &event_tx);
+        flush_pending_chats(&mut pending, &mut pacer, &out_tx, &event_tx, start);
         assert_eq!(pending.len(), 1);
         assert!(matches!(
             out_rx.try_recv(),
@@ -1974,12 +2038,95 @@ mod tests {
             event_rx.try_recv(),
             Ok(CallEvent::ChatSent(text)) if text == "1"
         ));
-        flush_pending_chats(&mut pending, &out_tx, &event_tx);
+        flush_pending_chats(&mut pending, &mut pacer, &out_tx, &event_tx, start);
         assert!(pending.is_empty());
         assert!(matches!(
             event_rx.try_recv(),
             Ok(CallEvent::ChatSent(text)) if text == "2"
         ));
+    }
+
+    #[test]
+    fn flush_pending_chats_paces_burst_of_eight_then_one_per_400ms() {
+        // 保留分・リアクション連打の一斉投入でも、受信側レート制限と
+        // 同じバースト8通までしか即時送らず、以降は400msで1通ずつ送る。
+        let (out_tx, mut out_rx) = mpsc::channel::<ClientMessage>(64);
+        let (event_tx, mut event_rx) = mpsc::channel::<CallEvent>(64);
+        let mut pending: VecDeque<String> = (0..12).map(|i| format!("m{i}")).collect();
+        let start = Instant::now();
+        let mut pacer = ChatSendPacer::new(start);
+        flush_pending_chats(&mut pending, &mut pacer, &out_tx, &event_tx, start);
+        assert_eq!(pending.len(), 4);
+        assert_eq!(pending.front().map(String::as_str), Some("m8"));
+        // 400ms未満ではまだ回復しない（tick の送り直しでも送れない）。
+        flush_pending_chats(
+            &mut pending,
+            &mut pacer,
+            &out_tx,
+            &event_tx,
+            start + Duration::from_millis(399),
+        );
+        assert_eq!(pending.len(), 4);
+        // ちょうど400msで1通分だけ回復する。
+        flush_pending_chats(
+            &mut pending,
+            &mut pacer,
+            &out_tx,
+            &event_tx,
+            start + Duration::from_millis(400),
+        );
+        assert_eq!(pending.len(), 3);
+        assert_eq!(pending.front().map(String::as_str), Some("m9"));
+        // 長く待てばバースト分まで回復するが、それ以上は溜まらない。
+        flush_pending_chats(
+            &mut pending,
+            &mut pacer,
+            &out_tx,
+            &event_tx,
+            start + Duration::from_secs(60),
+        );
+        assert!(pending.is_empty());
+        // 送れた分だけ ChatSent が順番どおり出る。
+        let mut sent = Vec::new();
+        while let Ok(msg) = out_rx.try_recv() {
+            if let ClientMessage::Chat { text } = msg {
+                sent.push(text);
+            }
+        }
+        assert_eq!(sent.len(), 12);
+        assert_eq!(sent.first().map(String::as_str), Some("m0"));
+        assert_eq!(sent.last().map(String::as_str), Some("m11"));
+        let mut reported = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            assert!(matches!(event, CallEvent::ChatSent(_)));
+            reported += 1;
+        }
+        assert_eq!(reported, 12);
+    }
+
+    #[test]
+    fn flush_pending_chats_does_not_consume_token_when_transport_full() {
+        // 輸送キュー満杯で送れなかった分はトークンを消費しない
+        // （空いた直後にバースト分をそのまま送れる）。
+        let (out_tx, mut out_rx) = mpsc::channel::<ClientMessage>(1);
+        let (event_tx, _event_rx) = mpsc::channel::<CallEvent>(64);
+        out_tx.try_send(ClientMessage::Ping).unwrap();
+        let mut pending: VecDeque<String> = (0..10).map(|i| format!("m{i}")).collect();
+        let start = Instant::now();
+        let mut pacer = ChatSendPacer::new(start);
+        flush_pending_chats(&mut pending, &mut pacer, &out_tx, &event_tx, start);
+        assert_eq!(pending.len(), 10);
+        assert!(matches!(out_rx.try_recv(), Ok(ClientMessage::Ping)));
+        // キュー容量1なので1通ずつしか渡せないが、ペーシングでは
+        // 8通目まで止まらない（満杯時の試行でトークンを失っていない）。
+        for expected_remaining in (2..10).rev() {
+            flush_pending_chats(&mut pending, &mut pacer, &out_tx, &event_tx, start);
+            assert_eq!(pending.len(), expected_remaining);
+            assert!(matches!(out_rx.try_recv(), Ok(ClientMessage::Chat { .. })));
+        }
+        // 9通目はペーシング待ちになる。
+        flush_pending_chats(&mut pending, &mut pacer, &out_tx, &event_tx, start);
+        assert_eq!(pending.len(), 2);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.10 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.11 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -71,7 +71,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.10</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.11</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -294,15 +294,21 @@ function mqttPacket(header,body){return new Uint8Array([header,...remainingLengt
 
 // チャット本文の整形: 制御文字を除去し、前後空白を落として200文字まで。
 // 送信・受信の両方で使う（相手が細工した presence でも安全に表示できる）。
+// isolate（U+2066〜2069）等の書式文字も除去する（表示の向きを
+// 細工して別人・別文に見せかけるのを防ぐ）。それだけの名前は
+// 空になり、呼び出し側で「テスト」になる。
+function stripInvisibleChars(text){
+  return String(text||"").replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060\u2066-\u206f\ufeff]/g,"");
+}
 function sanitizeChatText(text){
   if(typeof text!=="string")return "";
-  var cleaned=text.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g,"").trim();
+  var cleaned=stripInvisibleChars(text).trim();
   // ネイティブ版と揃え、200文字超は切り詰めず不正として捨てる
   if([...cleaned].length>200)return "";
   return cleaned;
 }
 function sanitizeDisplayName(name){
-  return String(name||"").replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g,"").trim();
+  return stripInvisibleChars(name).trim();
 }
 // presence 内の chat:{seq,text} を検証する。不正なら null。
 // トップレベルと peer 内のどちらにあっても読めるようにする
@@ -333,8 +339,13 @@ class MqttSignaling{
     // 同じ文が再表示されることはない）。
     this.chatSeq=(initialState&&initialState.chatSeq)||0;
     this.chatText=(initialState&&initialState.chatText)||"";
-    this.chatSeen=new Map(); // peer_id -> 表示済み/基準の seq
-    this.chatLastAt=new Map(); // peer_id -> 最後に表示した時刻（400ms間引き用）
+    // chatSeen/chatLastAt は state 側の Map をそのまま共有し、再接続で
+    // sig が作り直されても引き継ぐ。切断中に相手が送った最新1件は
+    // retained presence に残るので、再接続時に seq が進んだ分として
+    // 復元表示できる（初回扱いで基準記録だけにしない）。
+    // clear するのは部屋を変える新規入室時（enter）だけ。
+    this.chatSeen=(initialState&&initialState.chatSeen)||new Map(); // peer_id -> 表示済み/基準の seq
+    this.chatLastAt=(initialState&&initialState.chatLastAt)||new Map(); // peer_id -> 最後に表示した時刻（400ms間引き用）
     this.chatQueue=[]; // 400ms未満で届いた分の遅延キュー（上限20）
     this.chatQueueTimer=null;
     this.pendingChats=[]; // 入室完了前に届いた分（入室後に表示）
@@ -422,11 +433,14 @@ class MqttSignaling{
       this.send(mqttPacket(0x82,subBody));
       this.collectDeadline=Date.now()+1200;
       // SUBACKが返らないまま claim すると、誰の presence も見えない
-      // 空部屋として入室してしまう。5秒無応答ならエラーでロビーへ戻す。
+      // 空部屋として入室してしまう。5秒無応答なら切断する。
+      // SUBACK拒否側と同じく close()（非final）にし、初回入室時だけ
+      // onError/onClose 側でロビーへ戻し、入室済みの再接続中は
+      // ロビー落ちせず再接続に回す。
       this.subackTimer=setTimeout(()=>{
         if(!this.subacked&&!this.closed){
           this.h.onError("公開ブローカーから購読の応答がありません。もう一度試してね");
-          this.close(true);
+          this.close();
         }
       },5000);
       return;
@@ -481,10 +495,29 @@ class MqttSignaling{
     while(this.chatSeen.size>64){
       let removed=false;
       for(const id of this.chatSeen.keys()){
-        if(!this.peers.has(id)){this.chatSeen.delete(id);removed=true;break;}
+        if(!this.peers.has(id)){
+          this.chatSeen.delete(id);
+          this.chatLastAt.delete(id); // chatLastAt も連動して消す
+          removed=true;break;
+        }
       }
       if(!removed)break;
     }
+    // chatLastAt 単体でも上限64（現在いる相手を除いて古い順に消す）
+    while(this.chatLastAt.size>64){
+      let removed=false;
+      for(const id of this.chatLastAt.keys()){
+        if(!this.peers.has(id)){this.chatLastAt.delete(id);removed=true;break;}
+      }
+      if(!removed)break;
+    }
+  }
+  // チャット表示時刻の記録。Mapの挿入順を新しい側へ寄せてから
+  // prune する（上限超過時に古い順で消せるように）。
+  markChatDisplayed(peerId){
+    this.chatLastAt.delete(peerId);
+    this.chatLastAt.set(peerId,Date.now());
+    this.pruneChatSeen();
   }
   dropQueuedChats(peerId){
     if(!this.chatQueue.length)return;
@@ -512,7 +545,7 @@ class MqttSignaling{
         return;
       }
       this.chatQueue.shift();
-      this.chatLastAt.set(head.peerId,Date.now());
+      this.markChatDisplayed(head.peerId);
       try{if(this.h.onChat)this.h.onChat(head.peerId,head.name,head.text);}catch(e){}
     }
   }
@@ -532,8 +565,10 @@ class MqttSignaling{
     const now=Math.floor(Date.now()/1000);
     if(retain&&now-p.ts>90)return;
     if(p.ts>now+300)return;
-    const name=sanitizeDisplayName(p.peer.display_name);
-    if(!name||[...name].length>32)return;
+    // 書式文字だけ等で空になった名前は「テスト」として扱う
+    // （相手自体を無視して通話・チャットまで落とさない）
+    const name=sanitizeDisplayName(p.peer.display_name)||"テスト";
+    if([...name].length>32)return;
     let joinedAt=p.joined_at_ms||0;
     if(joinedAt>Date.now()+300000)joinedAt=Date.now();
     const known=this.peers.get(peerId);
@@ -565,7 +600,7 @@ class MqttSignaling{
           const nowMs=Date.now();
           const queued=this.chatQueue.some(c=>c.peerId===peerId);
           if(!queued&&nowMs-(this.chatLastAt.get(peerId)||0)>=400){
-            this.chatLastAt.set(peerId,nowMs);
+            this.markChatDisplayed(peerId);
             if(this.h.onChat)this.h.onChat(peerId,fixedName,chat.text);
           }else{
             this.queueChat(peerId,fixedName,chat.text);
@@ -626,7 +661,10 @@ class MqttSignaling{
       this.h.onJoined(this.myId,existing);
       // 入室完了の直前に届いたチャットはここで表示する
       var queuedChats=this.pendingChats; this.pendingChats=[];
-      if(this.h.onChat)for(const c of queuedChats)this.h.onChat(c.peerId,c.name,c.text);
+      if(this.h.onChat)for(const c of queuedChats){
+        this.markChatDisplayed(c.peerId);
+        this.h.onChat(c.peerId,c.name,c.text);
+      }
       const rest=[];
       for(const s of this.pending){
         if(this.peers.has(s.from))this.h.onSignal(s.from,s.payload);else rest.push(s);
@@ -701,14 +739,21 @@ async function iceServers(){
 }
 
 // TURN資格は24時間で期限切れ。期限の1時間前を切ったら作り直す。
+// credential が空（crypto.subtle 失敗等で TURN を入れられなかった）
+// 場合は24時間キャッシュせず60秒だけ保持し、次回に再生成を試みる。
 // 同時呼び出しで二重生成しないよう、生成中の Promise を共有する。
 function ensureIce(){
-  if(state.ice&&Date.now()<=state.iceExpiresAt-3600000)
+  if(state.ice&&Date.now()<(state.iceRefreshAt||0))
     return Promise.resolve(state.ice);
   if(state.icePromise)return state.icePromise;
   var promise=iceServers().then(function(servers){
+    var hasTurn=false;
+    for(var i=0;i<servers.length;i++)
+      if(servers[i]&&servers[i].credential)hasTurn=true;
     state.ice=servers;
-    state.iceExpiresAt=Date.now()+86400000;
+    state.iceExpiresAt=Date.now()+(hasTurn?86400000:60000);
+    // TURN有りは期限1時間前に、無しは60秒後に作り直す
+    state.iceRefreshAt=hasTurn?state.iceExpiresAt-3600000:state.iceExpiresAt;
     return servers;
   });
   state.icePromise=promise;
@@ -725,9 +770,9 @@ const state={
   muted:false,sharing:false,joined:false,leaving:false,reconnectAttempt:0,reconnectTimer:null,
   entering:false,shareStarting:false,shareToken:null,connectGen:0,everJoined:false,fatalJoinError:null,lastErrorMsg:null,
   micPromise:null,meterToken:null,roomFullSince:0,roomFullRetry:false,meterRafId:null,meterUsesTimeout:false,
-  iceExpiresAt:0,icePromise:null,meterAnalyser:null,
+  iceExpiresAt:0,iceRefreshAt:0,icePromise:null,meterAnalyser:null,
   creatingPeers:new Map(),signalChains:new Map(),
-  chatSeq:0,chatText:"",
+  chatSeq:0,chatText:"",chatSeen:new Map(),chatLastAt:new Map(),
   audioCtx:null,dummyAudioCtx:null,ice:null,notifyAudioCtx:null,peerNoticeTimer:null,meLi:null
 };
 
@@ -989,17 +1034,31 @@ function clearChatLog(){
 // チャット送信（本文・リアクション共通）。送れたら true。
 var lastChatSentAt=0;
 function sendChatText(text){
-  // リアクション連打等で presence publish を連発しない（300ms間引き）
-  if(Date.now()-lastChatSentAt<300)return false;
   var cleaned=sanitizeChatText(text);
   if(!cleaned){
-    if(text&&text.trim())notice("チャットは200文字までだよ。短くして送ってね");
+    if(text&&text.trim()){
+      // 書式文字だけ等で空になった場合と200文字超を言い分ける
+      if([...stripInvisibleChars(text).trim()].length>200)
+        notice("チャットは200文字までだよ。短くして送ってね");
+      else
+        notice("送れる文字が入ってないよ。文字を入れて送ってね");
+    }
     return false;
   }
   if(!state.sig||!state.joined){
     notice("入室が完了したら送ってね");
     return false;
   }
+  // 相手がまだいない時は送信せず、入力を残して案内する（ネイティブと統一。
+  // 送信済み表示だけ残って誰にも届かないのを防ぐ）。参加者数は
+  // presence 側（sig.peers）で見る（PC作成待ちの相手も数える）。
+  var participantCount=(state.sig.peers?state.sig.peers.size:state.peers.size);
+  if(participantCount===0){
+    notice("相手がまだいないので届かないよ");
+    return false;
+  }
+  // リアクション連打等で presence publish を連発しない（300ms間引き）
+  if(Date.now()-lastChatSentAt<300)return false;
   if(!state.sig.sendChat(cleaned)){
     notice("いまは接続が切れてるよ。再接続したら送ってね");
     return false;
@@ -1113,24 +1172,101 @@ function pollPeerQuality(p){
 // ICE watchdog: offerer だけが、failed または disconnected 10秒超で
 // 5秒間隔・上限6回まで ICE restart の offer を送り直す。
 // connected/completed で回数をリセットする。
+// signalingState が stable でないまま（have-local-offer 等）ICE の
+// failed/disconnected が長引くと、従来は永久に再offerできなかった。
+// 10秒続いたら rollback を試み、失敗したら PC を作り直して再offer
+// できるようにする。上限6回に達しても、最後の試行から60秒経てば
+// 回数をリセットして再試行可能にする。
 function checkIceWatchdog(peer){
   if(!peer.isOfferer||!peer.pc)return;
   const st=peer.pc.iceConnectionState, now=Date.now();
   if(st==="connected"||st==="completed"){
-    peer.restartAttempts=0; peer.disconnectedSince=0; return;
+    peer.restartAttempts=0; peer.disconnectedSince=0;
+    peer.nonStableBadSince=0; return;
   }
   if(st==="disconnected"){
     if(!peer.disconnectedSince)peer.disconnectedSince=now;
   }else if(st!=="failed"){
-    peer.disconnectedSince=0; return; // new/checking/closed等は様子見
+    peer.disconnectedSince=0; peer.nonStableBadSince=0;
+    return; // new/checking/closed等は様子見
   }
+  // ICE不良中に stable でない状態がいつから続いているか記録する
+  if(peer.pc.signalingState!=="stable"){
+    if(!peer.nonStableBadSince)peer.nonStableBadSince=now;
+  }else peer.nonStableBadSince=0;
   const need=st==="failed"||now-peer.disconnectedSince>10000;
-  if(!need||peer.restartAttempts>=6)return;
+  if(!need)return;
+  if(peer.restartAttempts>=6){
+    // 上限到達後も60秒経てば再試行できるようにする
+    if(now-(peer.lastRestartAt||0)>=60000)peer.restartAttempts=0;
+    else return;
+  }
   if(now-(peer.lastRestartAt||0)<5000)return;
-  if(peer.pc.signalingState!=="stable")return; // 交渉中は次のポーリングで
   if(state.peers.get(peer.info.peer_id)!==peer||!state.sig)return;
+  if(peer.pc.signalingState!=="stable"){
+    if(now-(peer.nonStableBadSince||now)<10000)return; // 交渉中は少し待つ
+    if(peer.rollbackBusy)return;
+    peer.rollbackBusy=true;
+    peer.lastRestartAt=now; // rollback/作り直しの連打を防ぐ
+    var rollbackDone=function(ok){
+      peer.rollbackBusy=false;
+      peer.nonStableBadSince=0;
+      if(state.peers.get(peer.info.peer_id)!==peer||!state.sig)return;
+      var iceNow=peer.pc.iceConnectionState;
+      if(iceNow==="connected"||iceNow==="completed"){
+        peer.restartAttempts=0; peer.disconnectedSince=0; return;
+      }
+      if(ok&&peer.pc.signalingState==="stable"){
+        // stable に戻れたら、そのまま ICE restart の offer を送る
+        if(peer.restartAttempts<6){
+          peer.restartAttempts++;
+          peer.lastRestartAt=Date.now();
+          restartPeer(peer);
+        }
+      }else{
+        // rollback できない（have-remote-offer・closed・未対応等）
+        // 場合は PC を作り直す。回数に数えて上限・60秒リセットに乗せる。
+        peer.restartAttempts++;
+        peer.lastRestartAt=Date.now();
+        recreatePeerConnection(peer);
+      }
+    };
+    try{
+      var r=peer.pc.setLocalDescription({type:"rollback"});
+      if(r&&r.then)r.then(function(){rollbackDone(true);},
+        function(){rollbackDone(false);});
+      else rollbackDone(peer.pc.signalingState==="stable");
+    }catch(e){rollbackDone(false);}
+    return;
+  }
   peer.restartAttempts++; peer.lastRestartAt=now;
   restartPeer(peer);
+}
+// rollback 失敗時の最終手段: 古い PC を捨てて相手との接続を作り直す。
+// createPeer が offerer なら新しい offer を送る。音量設定は引き継ぐ。
+async function recreatePeerConnection(peer){
+  var id=peer.info.peer_id, volume=peer.volume;
+  if(state.peers.get(id)!==peer||!state.sig)return;
+  var entry=state.sig.peers.get(id);
+  if(!entry)return; // 相手がもういない
+  var info=entry.info;
+  removePeer(id);
+  try{
+    var created=await createPeer(info);
+    if(created&&volume!==undefined&&volume!==null){
+      created.volume=volume;
+      try{if(created.audioEl)created.audioEl.volume=volume;}catch(e){}
+      if(created.volumeSlider){
+        created.volumeSlider.value=String(Math.round(volume*100));
+        // 音量の数値表示（スライダーの次の要素）も合わせる
+        var valEl=created.volumeSlider.nextSibling;
+        if(valEl)valEl.textContent=Math.round(volume*100)+"%";
+      }
+    }
+  }catch(e){
+    if(state.sig&&state.sig.peers.has(id))
+      notice("相手との接続を作り直せなかったよ: "+(e&&e.message?e.message:e));
+  }
 }
 async function restartPeer(peer){
   var sig=state.sig;
@@ -1324,6 +1460,82 @@ function attachZoom(frame,video,isEnabled){
   frame.addEventListener("gesturestart",e=>e.preventDefault());
   frame.addEventListener("gesturechange",e=>e.preventDefault());
   frame.addEventListener("contextmenu",e=>{if(isEnabled())e.preventDefault();});
+  // Pointer Events が無い古い Safari（13未満）向け touch fallback。
+  // ズーム状態（scale/tx/ty）と zoomAt/reset は上と共用する。
+  // Pointer Events がある環境では従来通りそちらだけを使う（二重処理防止）。
+  if(!window.PointerEvent){
+    let touchPinch=null,touchDown=null,touchLast=null;
+    function touchPoint(t){
+      const r=frame.getBoundingClientRect();
+      return {x:t.clientX-r.left-r.width/2,y:t.clientY-r.top-r.height/2};
+    }
+    function pinchFromTouches(touches){
+      const a=touchPoint(touches[0]),b=touchPoint(touches[1]);
+      return {dist:Math.hypot(a.x-b.x,a.y-b.y),
+        mid:{x:(a.x+b.x)/2,y:(a.y+b.y)/2}};
+    }
+    function isButtonTarget(e){
+      return !!(e.target&&e.target.closest&&e.target.closest("button"));
+    }
+    frame.addEventListener("touchstart",function(e){
+      if(isButtonTarget(e)||!isEnabled())return;
+      if(e.touches.length>=2){
+        touchPinch=pinchFromTouches(e.touches);
+        touchDown=null; touchLast=null;
+        e.preventDefault(); // ページ全体のピンチズームを止める
+      }else if(e.touches.length===1){
+        const p=touchPoint(e.touches[0]);
+        touchDown={t:Date.now(),p:p};
+        touchLast=p;
+        if(scale>1)e.preventDefault();
+      }
+    },false);
+    frame.addEventListener("touchmove",function(e){
+      if(!isEnabled()){touchPinch=null;touchDown=null;touchLast=null;return;}
+      if(e.touches.length>=2){
+        const now=pinchFromTouches(e.touches);
+        if(touchPinch&&touchPinch.dist>0&&now.dist>0)
+          zoomAt(touchPinch.mid,now.mid,scale*now.dist/touchPinch.dist);
+        touchPinch=now;
+        touchDown=null;
+        e.preventDefault();
+      }else if(e.touches.length===1&&scale>1&&touchLast){
+        const cur=touchPoint(e.touches[0]);
+        tx+=cur.x-touchLast.x; ty+=cur.y-touchLast.y;
+        touchLast=cur;
+        clampPan(); render();
+        e.preventDefault(); // ズーム中のドラッグでページをスクロールさせない
+      }
+    },false);
+    function endTouch(e){
+      if(e.touches.length>=2){
+        touchPinch=pinchFromTouches(e.touches);
+        return;
+      }
+      if(e.touches.length===1){
+        // ピンチから指1本になったら、残った指をパン／タップの起点にし直す
+        touchPinch=null;
+        touchDown=null;
+        touchLast=touchPoint(e.touches[0]);
+        return;
+      }
+      touchPinch=null; touchLast=null;
+      if(e.type==="touchend"&&touchDown&&e.changedTouches.length){
+        const p=touchPoint(e.changedTouches[0]),now=Date.now();
+        if(now-touchDown.t<300
+            &&Math.hypot(p.x-touchDown.p.x,p.y-touchDown.p.y)<10){
+          if(lastTap&&now-lastTap.t<350
+              &&Math.hypot(p.x-lastTap.p.x,p.y-lastTap.p.y)<40){
+            reset(); lastTap=null;
+            e.preventDefault(); // ダブルタップズーム（ページ側）を止める
+          }else lastTap={t:now,p:p};
+        }else lastTap=null;
+      }
+      touchDown=null;
+    }
+    frame.addEventListener("touchend",endTouch,false);
+    frame.addEventListener("touchcancel",endTouch,false);
+  }
   return {reset,clamp:clampPan};
 }
 
@@ -1383,7 +1595,7 @@ async function createPeerInternal(info){
   if(!state.sig||!state.sig.peers.has(info.peer_id))return null;
   const pc=new PC({iceServers:ice});
   const peer={info,pc,isOfferer:state.myId<info.peer_id,restartAttempts:0,disconnectedSince:0,
-    lastRestartAt:0,analyser:null,dummyTracks:[],
+    lastRestartAt:0,nonStableBadSince:0,rollbackBusy:false,analyser:null,dummyTracks:[],
     pendingIce:[],everShared:!!info.sharing,volume:1,lastRttMs:null,statsBusy:false};
   state.peers.set(info.peer_id,peer);
   // 音声・画面の送受信枠を最初から用意（共有開始は replaceTrack で済む）。
@@ -1490,10 +1702,11 @@ async function createPeerInternal(info){
     const st=pc.iceConnectionState;
     if(st==="connected"||st==="completed"){
       peer.restartAttempts=0; peer.disconnectedSince=0;
+      peer.nonStableBadSince=0;
     }else if(st==="disconnected"){
       if(!peer.disconnectedSince)peer.disconnectedSince=Date.now();
     }else if(st!=="failed"){
-      peer.disconnectedSince=0;
+      peer.disconnectedSince=0; peer.nonStableBadSince=0;
     }
   };
   renderPeers();
@@ -1690,7 +1903,8 @@ async function connect(){
       state.reconnectTimer=setTimeout(()=>{if(gen===state.connectGen)connect();},wait*1000);
     }
   },{muted:effectiveMuted(),sharing:state.sharing,
-     chatSeq:state.chatSeq,chatText:state.chatText});
+     chatSeq:state.chatSeq,chatText:state.chatText,
+     chatSeen:state.chatSeen,chatLastAt:state.chatLastAt});
   }catch(e){
     backToLobby("接続先URLが正しくないみたい。招待文を丸ごと貼り直してね");
     return;
@@ -1740,6 +1954,9 @@ async function enter(server,code){
     clearPeerNotice();
     clearChatLog();
     state.chatSeq=0; state.chatText="";
+    // chatSeen/chatLastAt は再接続では引き継ぎ、部屋を変える
+    // 新規入室時（ここ）だけ clear する
+    state.chatSeen.clear(); state.chatLastAt.clear();
     $("inviteText").value=inviteText();
     updateShareButton();
     await connect();
@@ -1831,26 +2048,62 @@ $("copyLink").onclick=()=>{
   copyText(link,"招待リンクをコピーしたよ🐦");
 };
 $("mute").onclick=async()=>{
+  // 音声送信枠（audioSender）が無い相手しかいない状態（古いChromeで
+  // ダミー音声も作れなかった場合）では、マイクが取れても声は届かない。
+  // 無音のまま成功扱い（マイクOK表示・ミュート解除）にしない。
+  var micTargets=[...state.peers.values()];
+  var micSendable=micTargets.filter(function(p){return p.audioSender;});
+  var micNoSender=micTargets.length>0&&micSendable.length===0;
+  var micNoSenderGuide="このブラウザではマイク送信できないよ（聞く専門）。"
+    +"ブラウザを更新するか、アプリ版を使ってね";
   if(!state.micTrack){
     var muteGen=state.enterGen||0;
     await ensureMic();
     if(muteGen!==(state.enterGen||0)||state.leaving)return; // 退出・再入室を跨いだら触らない
     if(state.micTrack){
+      // マイク取得を待つ間に相手構成が変わっているかもしれないので数え直す
+      micTargets=[...state.peers.values()];
+      micSendable=micTargets.filter(function(p){return p.audioSender;});
+      micNoSender=micTargets.length>0&&micSendable.length===0;
+      if(micNoSender){
+        state.muted=true;
+        state.micTrack.enabled=false;
+        $("micState").textContent=micNoSenderGuide;
+        notice(micNoSenderGuide);
+        updateMuteButton();
+        if(state.sig)state.sig.setMuted(true);
+        renderPeers();
+        return;
+      }
       // マイクが取れたらミュートへ反転させず、話せる状態にする
       state.muted=false;
       state.micTrack.enabled=true;
-      for(const p of state.peers.values())
+      for(const p of micSendable)
         safeReplaceTrack(p.audioSender,state.micTrack).catch(function(){
           notice("マイクを相手へつなぎ直せなかったよ。一度退出して入り直してね");
         });
+      if(micSendable.length<micTargets.length){
+        $("micState").textContent="🎙 マイクOK（一部の相手にはマイクを送れないよ）";
+        notice("一部の相手にはマイクを送れないみたい（接続を作り直すと直ることがあるよ）");
+      }
       updateMuteButton();
       if(state.sig)state.sig.setMuted(false);
       renderPeers();
     }
     return; // 取れなかった時もミュート状態は変えない（案内は micState に出る）
   }
+  if(state.muted&&micNoSender){
+    // 送信枠が無いままミュート解除しても声は届かないので解除しない
+    $("micState").textContent=micNoSenderGuide;
+    notice(micNoSenderGuide);
+    if(state.sig)state.sig.setMuted(true);
+    updateMuteButton(); renderPeers();
+    return;
+  }
   state.muted=!state.muted;
   if(state.micTrack)state.micTrack.enabled=!state.muted;
+  if(!state.muted&&micSendable.length<micTargets.length)
+    notice("一部の相手にはマイクを送れないみたい（接続を作り直すと直ることがあるよ）");
   updateMuteButton();
   if(state.sig)state.sig.setMuted(state.muted);
   renderPeers();

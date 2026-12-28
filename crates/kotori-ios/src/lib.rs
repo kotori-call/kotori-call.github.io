@@ -626,8 +626,17 @@ async fn event_loop(mut events: tokio::sync::mpsc::Receiver<CallEvent>, generati
     }
 }
 
+/// 入室前に表示名を相手に見える形へ正規化する。ゼロ幅・書式文字
+/// （Cf系）だけの名前は除去後に空になるので、空欄と同じ「テスト」で
+/// 入る（見えない名前のまま入室が失敗したり、自分の画面だけ
+/// ゼロ幅文字が残ったりしないように、入室前にここで揃える）。
+fn normalize_display_name(raw: &str) -> String {
+    validate_display_name(raw).unwrap_or_else(|_| "テスト".to_string())
+}
+
 /// LIFECYCLE ロック保持中に呼ぶこと（join / leave の直列化）。
 fn join_room_blocking(server_url: &str, room_code: &str, display_name: &str) -> bool {
+    let display_name = normalize_display_name(display_name);
     teardown_call();
     // 世代を進めて旧 event_loop を無効化してから状態を初期化する。
     let generation = {
@@ -652,7 +661,7 @@ fn join_room_blocking(server_url: &str, room_code: &str, display_name: &str) -> 
     let mut handle = match runtime.block_on(join_room(
         server_url,
         room_code,
-        display_name,
+        &display_name,
         CallConfig::default(),
     )) {
         Ok(handle) => handle,
@@ -667,10 +676,8 @@ fn join_room_blocking(server_url: &str, room_code: &str, display_name: &str) -> 
         let mut shared = lock_shared();
         shared.joined = true;
         shared.self_id = handle.peer_id.clone();
-        // 自分の表示名も相手に見える形（制御文字除去済み）で持つ。
-        // 入力そのままだと自分の画面だけ表示がずれたり反転したりする。
-        shared.self_name =
-            validate_display_name(display_name).unwrap_or_else(|_| display_name.trim().to_string());
+        // 自分の表示名も入室時に正規化した形（相手に見える形）で持つ。
+        shared.self_name = display_name;
         shared.peers = handle.peers.clone();
         shared.set_note(String::new());
         shared.refresh_screen_owner();
@@ -1029,6 +1036,22 @@ pub unsafe extern "C" fn kotori_free_string(ptr: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_display_name_defaults_zero_width_only_to_test() {
+        // ゼロ幅・書式文字だけ／空欄は「テスト」、混入分は除去して残す。
+        for invisible in [
+            "\u{200b}",
+            "\u{200c}\u{200d}",
+            "\u{2060}",
+            "\u{feff}",
+            "",
+            "   ",
+        ] {
+            assert_eq!(normalize_display_name(invisible), "テスト", "{invisible:?}");
+        }
+        assert_eq!(normalize_display_name(" あ\u{200b}お\u{feff} "), "あお");
+    }
 
     #[test]
     fn audio_mixes_overlapping_frames_and_caps_buffer() {

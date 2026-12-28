@@ -1044,6 +1044,12 @@ fn validate_display_name(raw: &str) -> Option<String> {
     }
 }
 
+/// 相手不在でチャット／リアクション送信を止めるべきか。
+/// 再接続中は参加者一覧が保持され、保留分が再入室後に届くので止めない。
+fn chat_blocked_without_peers(peer_count: usize, reconnecting: bool) -> bool {
+    peer_count == 0 && !reconnecting
+}
+
 /// 接続先とルームコードから招待文を作る。コードが不正なら None。
 /// 部屋を作った人だけでなく、入室した人が別の友達を呼ぶ時にも使う。
 fn invite_text(server_url: &str, room_code: &str) -> Option<String> {
@@ -1660,10 +1666,13 @@ impl KotoriApp {
             self.set_transient_status("チャットは部屋に入ってから送れるよ".into());
             return false;
         }
-        if self.peers.is_empty() {
+        if chat_blocked_without_peers(self.peers.len(), self.reconnecting) {
             // 相手待ちの間に送った分は後入り者には届かない（presence の
-            // 初回は基準記録のみ）。送れたつもりにならないよう知らせる。
-            self.set_transient_status("相手がまだいないので、このチャットは届かないよ".into());
+            // 初回は基準記録のみ）。送らずに入力を残して知らせる。
+            // 再接続中は参加者一覧が保持され、保留分が再入室後に
+            // 届くので塞がない。
+            self.set_transient_status("相手がまだいないので届かないよ".into());
+            return false;
         }
         let Some(text) = validate_chat_text(text) else {
             self.set_transient_status(format!("チャットは1〜{MAX_CHAT_TEXT_CHARS}文字で入れてね"));
@@ -3466,6 +3475,16 @@ mod tests {
             validate_display_name("あ\u{200b}お\u{feff}"),
             Some("あお".to_string())
         );
+    }
+
+    #[test]
+    fn chat_blocked_only_when_alone_and_not_reconnecting() {
+        // 相手不在（通常時）は送らず入力を残す。再接続中の保留送信と、
+        // 相手がいる時の送信は塞がない。
+        assert!(chat_blocked_without_peers(0, false));
+        assert!(!chat_blocked_without_peers(0, true));
+        assert!(!chat_blocked_without_peers(1, false));
+        assert!(!chat_blocked_without_peers(2, true));
     }
 
     #[test]
