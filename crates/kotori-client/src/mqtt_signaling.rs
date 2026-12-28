@@ -209,7 +209,17 @@ struct PresencePayload {
     /// presence には無いので None になる（互換維持）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     chat: Option<ChatPayload>,
+    /// 直近のチャット履歴（最大5件、古い順）。受信側が切断中に
+    /// 複数送られても、再接続時にまとめて復元できるようにする。
+    /// `chat` は旧クライアント用に最新1件を残す。旧クライアントは
+    /// 未知フィールドとして無視する。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    chats: Vec<ChatPayload>,
 }
+
+/// presence に載せるチャット履歴の上限。受信側のバースト上限8通を
+/// 超えない範囲で、切断中の数通を復元できる件数にする。
+const MAX_CHAT_HISTORY: usize = 5;
 
 /// presence に載せるチャット1件分。`seq` は送信者ごとに単調増加し、
 /// 受信側は heartbeat / retained の繰り返しを seq で重複排除する。
@@ -243,6 +253,39 @@ fn chat_emission(
         return (last_seq, None);
     }
     (chat.seq, validate_chat_text(&chat.text))
+}
+
+/// 履歴付き presence のチャットをまとめて扱う。戻り値は
+/// （記録すべき seq, 表示すべき検証済み本文の列）。
+/// 履歴が無い旧クライアント分は `chat` 1件に落とす。履歴は
+/// seq 順に並べ替え、重複・巻き戻り・上限超過分は捨てる。
+fn chat_emissions(
+    first_presence: bool,
+    last_seq: u64,
+    chat: Option<&ChatPayload>,
+    chats: &[ChatPayload],
+) -> (u64, Vec<String>) {
+    if chats.is_empty() {
+        let (seq, text) = chat_emission(first_presence, last_seq, chat);
+        return (seq, text.into_iter().collect());
+    }
+    let mut sorted: Vec<&ChatPayload> = chats.iter().collect();
+    sorted.sort_by_key(|c| c.seq);
+    let mut seq = last_seq;
+    let mut texts = Vec::new();
+    for entry in sorted {
+        if entry.seq <= seq {
+            continue;
+        }
+        // 本文が不正でも seq は進める（再処理しない）。
+        seq = entry.seq;
+        if !first_presence && texts.len() < MAX_CHAT_HISTORY {
+            if let Some(text) = validate_chat_text(&entry.text) {
+                texts.push(text);
+            }
+        }
+    }
+    (seq, texts)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -304,12 +347,25 @@ fn validate_presence(
     let display_name = validate_display_name(&payload.peer.display_name).ok()?;
     let mut peer = payload.peer.clone();
     peer.display_name = display_name;
-    // claim 時刻が未来すぎる場合は今に寄せる（時計が進んだ端末が
-    // 常に後着扱いで追い出されないように）。
-    let joined_at_ms = if payload.joined_at_ms > now_ms.saturating_add(300_000) {
-        now_ms
+    // 時計ずれの補正: heartbeat の ts と受信時刻の差が10秒を超えたら
+    // 送信者の時計がずれているとみなし、claim 時刻も同じだけ寄せる。
+    // 寄せないと、時計が遅れた9人目が先着扱いで正規参加者を
+    // 追い出したり、進んだ端末が常に後着扱いになったりする。
+    // 補正は±5分まで（ts の未来許容と同じ範囲）。
+    // 10秒以下は heartbeat の間隔・遅延の範囲なので触らない
+    // （長く在室している人の claim 時刻をずらさないため）。
+    let joined_at_ms = if payload.joined_at_ms == 0 {
+        0
     } else {
-        payload.joined_at_ms
+        let skew_ms = now_ms as i128 - i128::from(payload.ts) * 1000;
+        if skew_ms.abs() > 10_000 {
+            let corrected = i128::from(payload.joined_at_ms) + skew_ms.clamp(-300_000, 300_000);
+            corrected.clamp(0, i128::from(now_ms) + 300_000) as u64
+        } else if payload.joined_at_ms > now_ms.saturating_add(300_000) {
+            now_ms
+        } else {
+            payload.joined_at_ms
+        }
     };
     Some((peer, joined_at_ms))
 }
@@ -602,6 +658,7 @@ async fn run_mqtt(
     // 自分の最後のチャット。presence のたびに載せ直す（retained でも
     // 後入り者は基準 seq として記録するだけなので再表示されない）。
     let mut my_chat: Option<ChatPayload> = None;
+    let mut my_chats: Vec<ChatPayload> = Vec::new();
     let mut peers: HashMap<PeerId, PeerEntry> = HashMap::new();
     let mut pending_signals: Vec<(PeerId, SignalPayload, Instant)> = Vec::new();
     // claim 後・入室確定前に届いたチャット。確定直後に順番どおり発行する。
@@ -637,6 +694,7 @@ async fn run_mqtt(
                 ts: now_secs(),
                 joined_at_ms: my_joined_at_ms,
                 chat: my_chat.clone(),
+                chats: my_chats.clone(),
             })
             .unwrap_or_default();
             publish!(&presence_topic, &payload, true)
@@ -896,10 +954,11 @@ async fn run_mqtt(
                                 // 入室確定前（claim 再確認中）に増えた分は
                                 // seq だけ進めて表示しない（入室失敗時に
                                 // ログだけ残らないように）。
-                                let (last_chat_seq, chat_text) = chat_emission(
+                                let (last_chat_seq, chat_texts) = chat_emissions(
                                     known.is_none(),
                                     known.as_ref().map(|(_, _, seq)| *seq).unwrap_or(0),
                                     presence.chat.as_ref(),
+                                    &presence.chats,
                                 );
                                 peers.insert(peer_id.clone(), PeerEntry {
                                     info: peer.clone(),
@@ -943,7 +1002,7 @@ async fn run_mqtt(
                                 // 発行する（session 側の既知ピア判定を通すため）。
                                 // claim 後・確定前の分は捨てずに保留し、確定
                                 // 直後に発行する（claim 前の分は基準記録のみ）。
-                                if let Some(text) = chat_text {
+                                for text in chat_texts {
                                     if joined {
                                         if !emit(&in_tx, ServerMessage::Chat {
                                             peer_id: peer.peer_id.clone(),
@@ -1019,7 +1078,12 @@ async fn run_mqtt(
                                 .as_ref()
                                 .map(|chat| chat.seq.wrapping_add(1))
                                 .unwrap_or(1);
-                            my_chat = Some(ChatPayload { seq, text });
+                            let entry = ChatPayload { seq, text };
+                            my_chat = Some(entry.clone());
+                            my_chats.push(entry);
+                            if my_chats.len() > MAX_CHAT_HISTORY {
+                                my_chats.remove(0);
+                            }
                             if claimed && !publish_presence!() { break; }
                         }
                     }
@@ -1076,6 +1140,7 @@ mod tests {
             ts: 1_000,
             joined_at_ms: 1_000_000,
             chat: None,
+            chats: Vec::new(),
         }
     }
 
@@ -1207,6 +1272,58 @@ mod tests {
         );
         // chat が無い presence では基準は変わらない。
         assert_eq!(chat_emission(false, 8, None), (8, None));
+    }
+
+    #[test]
+    fn chat_emissions_restore_history_in_order() {
+        let chat = |seq: u64, text: &str| ChatPayload {
+            seq,
+            text: text.into(),
+        };
+        // 切断中に送られた複数件が seq 順に復元される（並びが乱れていても）。
+        let history = vec![chat(7, "3"), chat(5, "1"), chat(6, "2")];
+        assert_eq!(
+            chat_emissions(false, 4, Some(&chat(7, "3")), &history),
+            (7, vec!["1".to_string(), "2".to_string(), "3".to_string()])
+        );
+        // 既に見た分・重複は出さない。
+        let history = vec![chat(5, "1"), chat(5, "1"), chat(6, "2")];
+        assert_eq!(
+            chat_emissions(false, 5, None, &history),
+            (6, vec!["2".to_string()])
+        );
+        // 初回 presence は基準記録のみ（入室前の会話を再表示しない）。
+        assert_eq!(
+            chat_emissions(true, 0, None, &history),
+            (6, Vec::<String>::new())
+        );
+        // 履歴が無い旧クライアント分は chat 1件に落とす。
+        assert_eq!(
+            chat_emissions(false, 0, Some(&chat(1, "やあ")), &[]),
+            (1, vec!["やあ".to_string()])
+        );
+    }
+
+    #[test]
+    fn presence_clock_skew_correction() {
+        // 時計が4分遅れた端末: ts も claim 時刻も4分前。
+        // 補正後は受信側の時刻系に寄り、先着扱いにならない。
+        let mut slow = presence("p-1", "あお");
+        slow.ts = 1_000 - 240;
+        slow.joined_at_ms = 1_000_000 - 240_000;
+        let (_, joined) = validate_presence("p-1", &slow, false, 1_000, 1_000_000).unwrap();
+        assert_eq!(joined, 1_000_000);
+        // 時計が4分進んだ端末も同様に寄る。
+        let mut fast = presence("p-1", "あお");
+        fast.ts = 1_000 + 240;
+        fast.joined_at_ms = 1_000_000 + 240_000;
+        let (_, joined) = validate_presence("p-1", &fast, false, 1_000, 1_000_000).unwrap();
+        assert_eq!(joined, 1_000_000);
+        // 長く在室している人（claim が10分前、ts は現在）は触らない。
+        let mut old = presence("p-1", "あお");
+        old.joined_at_ms = 1_000_000 - 600_000;
+        let (_, joined) = validate_presence("p-1", &old, false, 1_000, 1_000_000).unwrap();
+        assert_eq!(joined, 400_000);
     }
 
     #[test]

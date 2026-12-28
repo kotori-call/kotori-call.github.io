@@ -302,6 +302,27 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * バックグラウンド中の終端切断監視。onPause で uiTick が止まるため、
+     * そのままでは満員競合の後着退出などで切断されてもマイク録音と
+     * 前面サービス（通話中通知）が前面復帰まで残ってしまう。
+     * 軽量に isJoined だけ見て、終端切断なら音声と前面サービスを止める。
+     * UI表示の後片付けは前面復帰時の refreshUi が行う（joined は残す）。
+     * 自動再接続中は Rust 側 joined が立ったままなので誤停止しない。
+     */
+    private val bgDisconnectWatch = object : Runnable {
+        override fun run() {
+            if (nativeOk && joined && !joining && !leaving &&
+                !NativeBridge.isJoined()
+            ) {
+                stopAudioThreads()
+                CallService.stopCall(this@MainActivity)
+                return
+            }
+            if (joined) uiHandler.postDelayed(this, 2_000L)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -324,7 +345,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.13"
+            text = "🐦 Kotori Call v1.0.0-beta.14"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -702,16 +723,20 @@ class MainActivity : Activity() {
             refreshTailscaleUi()
         }
         uiHandler.removeCallbacks(uiTick)
+        uiHandler.removeCallbacks(bgDisconnectWatch)
         uiHandler.post(uiTick)
     }
 
     override fun onPause() {
         uiHandler.removeCallbacks(uiTick)
+        uiHandler.removeCallbacks(bgDisconnectWatch)
+        if (joined) uiHandler.postDelayed(bgDisconnectWatch, 2_000L)
         super.onPause()
     }
 
     override fun onDestroy() {
         uiHandler.removeCallbacks(uiTick)
+        uiHandler.removeCallbacks(bgDisconnectWatch)
         try {
             getSystemService(AudioManager::class.java)
                 .unregisterAudioDeviceCallback(audioDeviceCallback)

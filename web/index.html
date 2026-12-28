@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Kotori Call v1.0.0-beta.13 — ブラウザ版</title>
+<title>Kotori Call v1.0.0-beta.14 — ブラウザ版</title>
 <style>
   :root{--bg:#FAF6EE;--ink:#2E2A24;--green:#5F7A5E;--green-d:#4A6249;--brown:#8A6D4F;--card:#FFFDF7;--line:#E4DCC8;--red:#B44A3C}
   *{box-sizing:border-box}
@@ -71,7 +71,7 @@
 </head>
 <body>
 <main>
-  <h1>🐦 Kotori Call v1.0.0-beta.13</h1>
+  <h1>🐦 Kotori Call v1.0.0-beta.14</h1>
   <p class="tag">軽くて、静かな、みんなの巣。Kotoriの通話用だよ（ブラウザ版）</p>
 
   <section class="card" id="lobby">
@@ -326,6 +326,29 @@ function parseChatField(payload){
   if(seq===0||!text)return {seq:seq,text:""};
   return {seq:seq,text:text};
 }
+// presence 内の chats:[{seq,text}…]（直近履歴）を検証して seq 順に返す。
+// 履歴が無い旧クライアント分は chat 1件の配列に落とす。
+function parseChatsField(payload){
+  var list=null;
+  if(payload&&payload.chats&&payload.chats.length)list=payload.chats;
+  else if(payload&&payload.peer&&payload.peer.chats&&payload.peer.chats.length)
+    list=payload.peer.chats;
+  if(!list){
+    var single=parseChatField(payload);
+    return single?[single]:[];
+  }
+  var out=[];
+  for(var i=0;i<list.length&&out.length<20;i++){
+    var entry=list[i];
+    if(!entry||typeof entry!=="object")continue;
+    var seq=entry.seq;
+    if(typeof seq!=="number"||!isFinite(seq)||Math.floor(seq)!==seq||seq<=0)
+      continue;
+    out.push({seq:seq,text:sanitizeChatText(entry.text)});
+  }
+  out.sort(function(a,b){return a.seq-b.seq;});
+  return out;
+}
 
 class MqttSignaling{
   constructor(serverUrl, room, displayName, handlers, initialState){
@@ -340,6 +363,9 @@ class MqttSignaling{
     // 同じ文が再表示されることはない）。
     this.chatSeq=(initialState&&initialState.chatSeq)||0;
     this.chatText=(initialState&&initialState.chatText)||"";
+    // 直近履歴（最大5件）も再接続で引き継ぐ。相手が切断中に
+    // 複数送っても、再接続時にまとめて復元できる。
+    this.chatHistory=(initialState&&initialState.chatHistory)||[];
     // chatSeen/chatLastAt は state 側の Map をそのまま共有し、再接続で
     // sig が作り直されても引き継ぐ。切断中に相手が送った最新1件は
     // retained presence に残るので、再接続時に seq が進んだ分として
@@ -347,9 +373,12 @@ class MqttSignaling{
     // clear するのは部屋を変える新規入室時（enter）だけ。
     this.chatSeen=(initialState&&initialState.chatSeen)||new Map(); // peer_id -> 表示済み/基準の seq
     this.chatLastAt=(initialState&&initialState.chatLastAt)||new Map(); // peer_id -> 最後に表示した時刻（400ms間引き用）
-    this.chatQueue=[]; // 400ms未満で届いた分の遅延キュー（上限20）
+    // 遅延キューと入室前保留も state 側の配列を共有し、再接続で
+    // sig が作り直されても消えないようにする（seq は表示前に
+    // 確定するので、消えるとその文は二度と表示されない）。
+    this.chatQueue=(initialState&&initialState.chatQueue)||[]; // 400ms間引きキュー（上限20）
     this.chatQueueTimer=null;
-    this.pendingChats=[]; // 入室完了前に届いた分（入室後に表示）
+    this.pendingChats=(initialState&&initialState.pendingChats)||[]; // 入室完了前に届いた分
     this.joinedAtMs=0; this.peers=new Map(); this.pending=[];
     this.seen=new Set(); this.buf=new Uint8Array(0);
     this.packetId=1; this.connacked=false; this.subacked=false; this.subPacketId=null;
@@ -381,6 +410,7 @@ class MqttSignaling{
     if(this.chatSeq>0&&this.chatText){
       // ネイティブ版（kotori-client）と同じトップレベル chat フィールド
       body.chat={seq:this.chatSeq,text:this.chatText};
+      if(this.chatHistory.length)body.chats=this.chatHistory;
     }
     const payload=enc.encode(JSON.stringify(body));
     this.publish(this.presenceTopic,payload,true);
@@ -394,6 +424,8 @@ class MqttSignaling{
     if(this.claimed&&this.ws.readyState!==WebSocket.OPEN)return false;
     this.chatSeq++;
     this.chatText=cleaned;
+    this.chatHistory.push({seq:this.chatSeq,text:cleaned});
+    while(this.chatHistory.length>5)this.chatHistory.shift();
     if(this.claimed)this.publishPresence();
     return true;
   }
@@ -533,21 +565,37 @@ class MqttSignaling{
     this.pumpChatQueue();
   }
   pumpChatQueue(){
-    if(this.chatQueueTimer||this.closed)return;
-    while(this.chatQueue.length){
-      const head=this.chatQueue[0];
-      // 退出した相手・自分が未入室の分は表示しない
-      if(!this.joined||!this.peers.has(head.peerId)){this.chatQueue.shift();continue;}
-      const wait=400-(Date.now()-(this.chatLastAt.get(head.peerId)||0));
-      if(wait>0){
-        this.chatQueueTimer=setTimeout(()=>{
-          this.chatQueueTimer=null; this.pumpChatQueue();
-        },wait);
-        return;
+    if(this.chatQueueTimer||this.closed||!this.joined)return;
+    // 相手ごとに400ms間引く。全体1本のFIFOだと、連投する相手の
+    // 滞留分が後ろの別人の分まで塞いでしまう（head-of-line）。
+    // 各相手の先頭のうち間引きを満たした分だけ表示し、同じ相手の
+    // 順序は守る。タイマーは最短の待ち時間で1個だけ張る。
+    var minWait=null;
+    var progress=true;
+    while(progress){
+      progress=false;
+      var seenPeers={};
+      for(var i=0;i<this.chatQueue.length;i++){
+        var item=this.chatQueue[i];
+        if(seenPeers[item.peerId])continue; // 同じ相手の2通目以降は先頭待ち
+        seenPeers[item.peerId]=true;
+        if(!this.peers.has(item.peerId)){
+          this.chatQueue.splice(i,1); progress=true; break;
+        }
+        var wait=400-(Date.now()-(this.chatLastAt.get(item.peerId)||0));
+        if(wait<=0){
+          this.chatQueue.splice(i,1);
+          this.markChatDisplayed(item.peerId);
+          try{if(this.h.onChat)this.h.onChat(item.peerId,item.name,item.text);}catch(e){}
+          progress=true; break;
+        }
+        if(minWait===null||wait<minWait)minWait=wait;
       }
-      this.chatQueue.shift();
-      this.markChatDisplayed(head.peerId);
-      try{if(this.h.onChat)this.h.onChat(head.peerId,head.name,head.text);}catch(e){}
+    }
+    if(this.chatQueue.length&&minWait!==null){
+      this.chatQueueTimer=setTimeout(()=>{
+        this.chatQueueTimer=null; this.pumpChatQueue();
+      },minWait);
     }
   }
   onPresence(peerId,payload,retain){
@@ -571,6 +619,17 @@ class MqttSignaling{
     const name=sanitizeDisplayName(p.peer.display_name)||"テスト";
     if([...name].length>32)return;
     let joinedAt=p.joined_at_ms||0;
+    // 時計ずれ補正（ネイティブ版と同じ）: ts と受信時刻の差が
+    // 10秒を超えたら claim 時刻も同じだけ寄せる（±5分まで）。
+    // 時計が遅れた9人目が先着扱いで正規参加者を追い出さないため。
+    if(joinedAt>0&&typeof p.ts==="number"){
+      var skewMs=Date.now()-p.ts*1000;
+      if(Math.abs(skewMs)>10000){
+        joinedAt+=Math.max(-300000,Math.min(300000,skewMs));
+        if(joinedAt<0)joinedAt=0;
+        if(joinedAt>Date.now()+300000)joinedAt=Date.now()+300000;
+      }
+    }
     if(joinedAt>Date.now()+300000)joinedAt=Date.now();
     const known=this.peers.get(peerId);
     if(!known&&this.peers.size>=32)return;
@@ -581,25 +640,29 @@ class MqttSignaling{
     // チャット受信: peer ごとに seq で重複を弾く。初回 presence は
     // 基準 seq の記録だけで表示しない（入室前から retained に残って
     // いた古い文を再表示しないため）。以降 seq が進んだ分だけ表示。
-    var chat=parseChatField(p);
+    var chats=parseChatsField(p);
+    var maxSeq=chats.length?chats[chats.length-1].seq:0;
     if(!this.chatSeen.has(peerId)){
-      this.chatSeen.set(peerId,chat?chat.seq:0);
+      this.chatSeen.set(peerId,maxSeq);
       this.pruneChatSeen();
     }else{
       // 最近見た相手を新しい側へ寄せる（上限超過時に古い順で消すため）
-      const seenSeq=this.chatSeen.get(peerId);
+      var seenSeq=this.chatSeen.get(peerId);
       this.chatSeen.delete(peerId); this.chatSeen.set(peerId,seenSeq);
-      if(chat&&chat.seq>seenSeq){
+      // 切断中に複数送られた分も履歴から seq 順に全部復元する。
+      for(var ci=0;ci<chats.length;ci++){
+        var chat=chats[ci];
+        if(chat.seq<=seenSeq)continue;
         // 本文が不正でも seq は進める（後から小さい seq の文を出さない）
-        this.chatSeen.set(peerId,chat.seq);
-        if(!chat.text){
-          // 不正な本文は表示しない
-        }else if(this.joined){
+        seenSeq=chat.seq;
+        this.chatSeen.set(peerId,seenSeq);
+        if(!chat.text)continue;
+        if(this.joined){
           // 受信レート制限: 同じ相手から400ms未満の連投は落とさず
           // 遅延キューへ回し、400ms間隔で表示する。キューに同じ相手の
           // 分が残っている間は順番が入れ替わらないよう必ずキューへ。
-          const nowMs=Date.now();
-          const queued=this.chatQueue.some(c=>c.peerId===peerId);
+          var nowMs=Date.now();
+          var queued=this.chatQueue.some(function(c){return c.peerId===peerId;});
           if(!queued&&nowMs-(this.chatLastAt.get(peerId)||0)>=400){
             this.markChatDisplayed(peerId);
             if(this.h.onChat)this.h.onChat(peerId,fixedName,chat.text);
@@ -660,12 +723,12 @@ class MqttSignaling{
       this.joined=true;
       const existing=others.slice(0,MAX_PEERS-1).map(([id])=>this.peers.get(id).info);
       this.h.onJoined(this.myId,existing);
-      // 入室完了の直前に届いたチャットはここで表示する
-      var queuedChats=this.pendingChats; this.pendingChats=[];
-      if(this.h.onChat)for(const c of queuedChats){
-        this.markChatDisplayed(c.peerId);
-        this.h.onChat(c.peerId,c.name,c.text);
-      }
+      // 入室完了の直前に届いたチャットはここで表示する。
+      // 一括表示せず遅延キュー経由にして400ms間引きに乗せる
+      // （再接続の収集待ちの間に溜まった分が一気に流れないように）。
+      var queuedChats=this.pendingChats.splice(0,this.pendingChats.length);
+      for(const c of queuedChats)this.queueChat(c.peerId,c.name,c.text);
+      this.pumpChatQueue(); // 再接続前に滞留していた分も再開する
       const rest=[];
       for(const s of this.pending){
         if(this.peers.has(s.from))this.h.onSignal(s.from,s.payload);else rest.push(s);
@@ -712,7 +775,8 @@ class MqttSignaling{
     clearTimeout(this.connackTimer);
     clearTimeout(this.subackTimer); this.subackTimer=null;
     clearTimeout(this.chatQueueTimer); this.chatQueueTimer=null;
-    this.chatQueue=[];
+    // chatQueue/pendingChats は state 共有なので消さない
+    // （再接続後の入室完了時に表示を再開する）。
     this.timers.forEach(clearInterval);
     this.h.onClose(this.final);
   }
@@ -773,7 +837,8 @@ const state={
   micPromise:null,meterToken:null,roomFullSince:0,roomFullRetry:false,meterRafId:null,meterUsesTimeout:false,
   iceExpiresAt:0,iceRefreshAt:0,icePromise:null,meterAnalyser:null,
   creatingPeers:new Map(),signalChains:new Map(),
-  chatSeq:0,chatText:"",chatSeen:new Map(),chatLastAt:new Map(),
+  chatSeq:0,chatText:"",chatHistory:[],chatSeen:new Map(),chatLastAt:new Map(),
+  chatQueue:[],pendingChats:[],
   audioCtx:null,dummyAudioCtx:null,ice:null,notifyAudioCtx:null,peerNoticeTimer:null,meLi:null
 };
 
@@ -1910,8 +1975,9 @@ async function connect(){
       state.reconnectTimer=setTimeout(()=>{if(gen===state.connectGen)connect();},wait*1000);
     }
   },{muted:effectiveMuted(),sharing:state.sharing,
-     chatSeq:state.chatSeq,chatText:state.chatText,
-     chatSeen:state.chatSeen,chatLastAt:state.chatLastAt});
+     chatSeq:state.chatSeq,chatText:state.chatText,chatHistory:state.chatHistory,
+     chatSeen:state.chatSeen,chatLastAt:state.chatLastAt,
+     chatQueue:state.chatQueue,pendingChats:state.pendingChats});
   }catch(e){
     backToLobby("接続先URLが正しくないみたい。招待文を丸ごと貼り直してね");
     return;
@@ -1961,7 +2027,8 @@ async function enter(server,code){
     $("roomCode").textContent=code;
     clearPeerNotice();
     clearChatLog();
-    state.chatSeq=0; state.chatText="";
+    state.chatSeq=0; state.chatText=""; state.chatHistory.length=0;
+    state.chatQueue.length=0; state.pendingChats.length=0;
     // chatSeen/chatLastAt は再接続では引き継ぎ、部屋を変える
     // 新規入室時（ここ）だけ clear する
     state.chatSeen.clear(); state.chatLastAt.clear();

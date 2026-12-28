@@ -75,7 +75,7 @@ struct ContentView: View {
 
     private var header: some View {
         VStack(spacing: 4) {
-            Text("🐦 Kotori Call v1.0.0-beta.13")
+            Text("🐦 Kotori Call v1.0.0-beta.14")
                 .font(.largeTitle.bold())
             Text("友達と話すための、小さな通話アプリ")
                 .font(.subheadline)
@@ -519,11 +519,14 @@ struct ContentView: View {
 private struct ZoomableRemoteImage: View {
     let image: UIImage
 
-    /// 現在の倍率と移動量（表示に使う値）。親の @State を共有するので、
+    /// 現在の倍率と移動量。親の @State を共有するので、
     /// NO INPUT SIGNAL でこのビューが消えても等倍に戻らない。
+    /// 移動量は表示枠サイズに対する割合で持つ（ポイント単位だと
+    /// 全画面でパンした後に通常表示へ戻った時、枠外へ消えてしまう。
+    /// 割合なら枠が変わっても同じ位置関係のまま収まる）。
     @Binding var scale: CGFloat
     @Binding var offset: CGSize
-    /// ジェスチャ開始時点の倍率と移動量。
+    /// ジェスチャ開始時点の倍率と移動量（割合）。
     /// MagnificationGesture / DragGesture の値は開始からの累積なので、
     /// これに足し合わせる形で現在の値を出す。
     @Binding var baseScale: CGFloat
@@ -547,7 +550,9 @@ private struct ZoomableRemoteImage: View {
                             .scaledToFit()
                             .frame(width: geo.size.width, height: geo.size.height)
                             .scaleEffect(scale)
-                            .offset(offset)
+                            .offset(
+                                x: offset.width * geo.size.width,
+                                y: offset.height * geo.size.height)
                     }
                     .frame(width: geo.size.width, height: geo.size.height)
                     // ジェスチャの当たり判定は変形しない枠全体に付ける。
@@ -560,7 +565,7 @@ private struct ZoomableRemoteImage: View {
                         dragGesture(containerSize: geo.size),
                         including: scale > 1 ? .all : .none)
                     .simultaneousGesture(
-                        magnificationGesture(containerSize: geo.size))
+                        magnificationGesture())
                     .onTapGesture(count: 2) {
                         reset()
                     }
@@ -570,14 +575,13 @@ private struct ZoomableRemoteImage: View {
             .cornerRadius(8)
     }
 
-    private func magnificationGesture(containerSize: CGSize) -> some Gesture {
+    private func magnificationGesture() -> some Gesture {
         MagnificationGesture()
             .onChanged { value in
                 scale = clampedScale(baseScale * value)
                 // 縮小した分だけ移動範囲も狭くなるので再クランプする
                 // （倍率 1 では移動量が自動的に 0 になる）。
-                offset = clampedOffset(
-                    offset, scale: scale, containerSize: containerSize)
+                offset = clampedOffset(offset, scale: scale)
             }
             .onEnded { _ in
                 baseScale = scale
@@ -589,11 +593,16 @@ private struct ZoomableRemoteImage: View {
         // minimumDistance を少し付け、ダブルタップと競合しないようにする。
         DragGesture(minimumDistance: 4)
             .onChanged { value in
+                // ドラッグ量（ポイント）を枠サイズに対する割合へ直す。
+                let dx = containerSize.width > 0
+                    ? value.translation.width / containerSize.width : 0
+                let dy = containerSize.height > 0
+                    ? value.translation.height / containerSize.height : 0
                 offset = clampedOffset(
                     CGSize(
-                        width: baseOffset.width + value.translation.width,
-                        height: baseOffset.height + value.translation.height),
-                    scale: scale, containerSize: containerSize)
+                        width: baseOffset.width + dx,
+                        height: baseOffset.height + dy),
+                    scale: scale)
             }
             .onEnded { _ in
                 baseOffset = offset
@@ -613,15 +622,13 @@ private struct ZoomableRemoteImage: View {
         min(max(value, 1), 5)
     }
 
-    /// 拡大した画像の端が枠の端より内側に入らない範囲に移動量を収める。
-    private func clampedOffset(
-        _ value: CGSize, scale: CGFloat, containerSize: CGSize
-    ) -> CGSize {
-        let maxX = max(0, containerSize.width * (scale - 1) / 2)
-        let maxY = max(0, containerSize.height * (scale - 1) / 2)
+    /// 拡大した画像の端が枠の端より内側に入らない範囲に移動量
+    /// （枠サイズに対する割合）を収める。
+    private func clampedOffset(_ value: CGSize, scale: CGFloat) -> CGSize {
+        let limit = max(0, (scale - 1) / 2)
         return CGSize(
-            width: min(max(value.width, -maxX), maxX),
-            height: min(max(value.height, -maxY), maxY))
+            width: min(max(value.width, -limit), limit),
+            height: min(max(value.height, -limit), limit))
     }
 }
 
