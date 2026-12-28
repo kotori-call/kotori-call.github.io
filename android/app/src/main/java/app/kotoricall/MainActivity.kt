@@ -118,15 +118,23 @@ class MainActivity : Activity() {
         set(v) { statePlaybackVolume = v }
     /** 相手画面のズーム状態。View変換（scale/translation）だけで表現し、
      *  ビットマップ更新（setImageBitmap/invalidate）には一切触れない。 */
-    private var remoteScale = 1f
-    private var remoteTransX = 0f
-    private var remoteTransY = 0f
+    private var remoteScale: Float
+        get() = stateRemoteScale
+        set(v) { stateRemoteScale = v }
+    private var remoteTransX: Float
+        get() = stateRemoteTransX
+        set(v) { stateRemoteTransX = v }
+    private var remoteTransY: Float
+        get() = stateRemoteTransY
+        set(v) { stateRemoteTransY = v }
     /** ドラッグ移動を追う指。ピンチ中・指の入れ替わりで跳ねないよう管理する。 */
     private var remoteDragPointerId = MotionEvent.INVALID_POINTER_ID
     private var remoteDragLastX = 0f
     private var remoteDragLastY = 0f
     /** 画面スロット世代の前回値。変わったら古い相手画面を消す。 */
-    private var lastVideoEpoch: Long = -1L
+    private var lastVideoEpoch: Long
+        get() = stateLastVideoEpoch
+        set(v) { stateLastVideoEpoch = v }
     /** 接続中のキャンセル要求。入室スレッド完了時に退出へ回す。 */
     private var joinCancelRequested: Boolean
         get() = stateJoinCancelRequested
@@ -347,7 +355,7 @@ class MainActivity : Activity() {
         }
         rootLayout = root
         root.addView(TextView(this).apply {
-            text = "🐦 Kotori Call v1.0.0-beta.20"
+            text = "🐦 Kotori Call v1.0.0-beta.21"
             textSize = 26f
             setTextColor(leaf)
         })
@@ -1153,7 +1161,15 @@ class MainActivity : Activity() {
         if (savedName.isNotEmpty()) nameInput.setText(savedName)
         // knownPeers は companion 保持なので基準はそのまま使う
         // （再生成を挟んだ入退室も通知できる）。
-        lastVideoEpoch = NativeBridge.videoEpoch()
+        // ズームも companion 保持。破棄中に共有者が交代していたら
+        // 古いズームを持ち越さず等倍へ戻し、そうでなければ復元する。
+        val epochNow = NativeBridge.videoEpoch()
+        if (lastVideoEpoch != -1L && epochNow != lastVideoEpoch) {
+            resetRemoteZoom()
+        } else {
+            applyRemoteZoom()
+        }
+        lastVideoEpoch = epochNow
         NativeBridge.setMuted(muted)
         // 出力先の手動選択（speakerOn）も companion 保持なので、
         // 引き取りでは初期化せず現在の選択のまま張り替える。
@@ -2544,6 +2560,11 @@ class MainActivity : Activity() {
         // 以下も再生成で失うと操作不能・古い表示・誤通知につながるため
         // プロセス単位で保持する。
         @Volatile private var stateKnownPeers: List<String>? = null
+        // ズーム状態も再生成で失わない（通話は companion で引き継がれるため）
+        @Volatile private var stateRemoteScale = 1f
+        @Volatile private var stateRemoteTransX = 0f
+        @Volatile private var stateRemoteTransY = 0f
+        @Volatile private var stateLastVideoEpoch: Long = -1L
         @Volatile private var statePlaybackVolume = 1f
         @Volatile private var stateVolumeLoaded = false
         @Volatile private var statePendingRestoreServer: String? = null

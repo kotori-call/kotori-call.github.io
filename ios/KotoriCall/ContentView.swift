@@ -13,6 +13,9 @@ struct ContentView: View {
     @State private var zoomOffset: CGSize = .zero
     @State private var zoomBaseScale: CGFloat = 1
     @State private var zoomBaseOffset: CGSize = .zero
+    /// ズームリセット世代。ジェスチャ中にリセットされても、進行中の
+    /// ジェスチャの累積値で拡大が復活しないよう世代で無効化する。
+    @State private var zoomResetGeneration = 0
     @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
 
@@ -61,6 +64,7 @@ struct ContentView: View {
                 zoomBaseScale = 1
                 zoomOffset = .zero
                 zoomBaseOffset = .zero
+                zoomResetGeneration += 1
             }
         }
         .onChange(of: model.videoEpoch) { _ in
@@ -69,6 +73,7 @@ struct ContentView: View {
             zoomBaseScale = 1
             zoomOffset = .zero
             zoomBaseOffset = .zero
+            zoomResetGeneration += 1
         }
         .onChange(of: scenePhase) { newPhase in
             // 設定アプリでマイクを許可して戻ったら案内を消す。
@@ -82,7 +87,7 @@ struct ContentView: View {
 
     private var header: some View {
         VStack(spacing: 4) {
-            Text("🐦 Kotori Call v1.0.0-beta.20")
+            Text("🐦 Kotori Call v1.0.0-beta.21")
                 .font(.largeTitle.bold())
             Text("友達と話すための、小さな通話アプリ")
                 .font(.subheadline)
@@ -147,7 +152,8 @@ struct ContentView: View {
                 ZoomableRemoteImage(
                     image: image,
                     scale: $zoomScale, offset: $zoomOffset,
-                    baseScale: $zoomBaseScale, baseOffset: $zoomBaseOffset)
+                    baseScale: $zoomBaseScale, baseOffset: $zoomBaseOffset,
+                        resetGeneration: $zoomResetGeneration)
                     .padding(.vertical, 8)
             } else {
                 Text(model.showNoInput ? "NO INPUT SIGNAL" : "相手の画面はまだ来ていません")
@@ -397,7 +403,8 @@ struct ContentView: View {
                     ZoomableRemoteImage(
                         image: image,
                         scale: $zoomScale, offset: $zoomOffset,
-                        baseScale: $zoomBaseScale, baseOffset: $zoomBaseOffset)
+                        baseScale: $zoomBaseScale, baseOffset: $zoomBaseOffset,
+                        resetGeneration: $zoomResetGeneration)
                     Text("ピンチで拡大・ドラッグで移動・ダブルタップでリセット")
                         .font(.caption)
                         .foregroundColor(KotoriTheme.muted)
@@ -538,6 +545,11 @@ private struct ZoomableRemoteImage: View {
     /// これに足し合わせる形で現在の値を出す。
     @Binding var baseScale: CGFloat
     @Binding var baseOffset: CGSize
+    /// リセット世代。ジェスチャ開始時の世代と違う間は、その
+    /// ジェスチャの累積値を無視する（リセット後に拡大が復活しない）。
+    @Binding var resetGeneration: Int
+    @State private var magnifyGeneration: Int?
+    @State private var dragGeneration: Int?
 
     private var imageAspectRatio: CGFloat {
         guard image.size.height > 0 else { return 16 / 9 }
@@ -585,14 +597,22 @@ private struct ZoomableRemoteImage: View {
     private func magnificationGesture() -> some Gesture {
         MagnificationGesture()
             .onChanged { value in
+                if magnifyGeneration == nil {
+                    magnifyGeneration = resetGeneration
+                }
+                guard magnifyGeneration == resetGeneration else { return }
                 scale = clampedScale(baseScale * value)
                 // 縮小した分だけ移動範囲も狭くなるので再クランプする
                 // （倍率 1 では移動量が自動的に 0 になる）。
                 offset = clampedOffset(offset, scale: scale)
             }
             .onEnded { _ in
-                baseScale = scale
-                baseOffset = offset
+                let valid = magnifyGeneration == resetGeneration
+                magnifyGeneration = nil
+                if valid {
+                    baseScale = scale
+                    baseOffset = offset
+                }
             }
     }
 
@@ -600,6 +620,10 @@ private struct ZoomableRemoteImage: View {
         // minimumDistance を少し付け、ダブルタップと競合しないようにする。
         DragGesture(minimumDistance: 4)
             .onChanged { value in
+                if dragGeneration == nil {
+                    dragGeneration = resetGeneration
+                }
+                guard dragGeneration == resetGeneration else { return }
                 // ドラッグ量（ポイント）を枠サイズに対する割合へ直す。
                 let dx = containerSize.width > 0
                     ? value.translation.width / containerSize.width : 0
@@ -612,11 +636,16 @@ private struct ZoomableRemoteImage: View {
                     scale: scale)
             }
             .onEnded { _ in
-                baseOffset = offset
+                let valid = dragGeneration == resetGeneration
+                dragGeneration = nil
+                if valid {
+                    baseOffset = offset
+                }
             }
     }
 
     private func reset() {
+        resetGeneration += 1
         withAnimation(.easeOut(duration: 0.25)) {
             scale = 1
             baseScale = 1

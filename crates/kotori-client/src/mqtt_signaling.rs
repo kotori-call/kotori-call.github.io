@@ -339,7 +339,7 @@ fn validate_presence(
     // 古い retained（異常終了の残り）は無視する。未来 ts の retained も
     // 捨てる: 時計が進んだ端末の異常終了の残りが幽霊として席を塞ぐため。
     // 実在者なら非 retained heartbeat が数秒で届いて拾える。
-    if retain && (now.saturating_sub(payload.ts) > 90 || payload.ts > now.saturating_add(60)) {
+    if retain && (now.saturating_sub(payload.ts) > 90 || payload.ts > now.saturating_add(10)) {
         return None;
     }
     let display_name = validate_display_name(&payload.peer.display_name).ok()?;
@@ -355,7 +355,9 @@ fn validate_presence(
     // 10秒以下は heartbeat の間隔・遅延の範囲なので触らない
     // （長く在室している人の claim 時刻をずらさないため）。
     let joined_at_ms = if payload.joined_at_ms == 0 {
-        0
+        // 0・未設定は最古（先着）扱いにせず「今」扱いにする
+        // （細工presenceで先着を奪わせない。旧クライアントも後着側）。
+        now_ms
     } else {
         let skew_ms = now_ms as i128 - i128::from(payload.ts) * 1000;
         if skew_ms.abs() > 10_000 {
@@ -741,12 +743,15 @@ async fn run_mqtt(
         }
         // 入室 claim: retained presence を集めたら自分の presence を出す。
         if connacked && !claimed && now >= collect_deadline {
-            if fresh_others!().len() >= MAX_PEERS_PER_ROOM {
+            let fresh_count = fresh_others!().len();
+            if fresh_count >= MAX_PEERS_PER_ROOM {
+                // 待機順位も伝える（何番目に待っているか分かるように）
+                let waiting = fresh_count - MAX_PEERS_PER_ROOM + 1;
                 let _ = emit_critical(
                     &in_tx,
                     ServerMessage::Error {
                         code: "room_full".into(),
-                        message: "部屋が満員です（最大8人）".into(),
+                        message: format!("部屋が満員です（最大8人）。待機順は{waiting}番目だよ"),
                     },
                 )
                 .await;
@@ -962,6 +967,7 @@ async fn run_mqtt(
                                         e.joined_at_ms,
                                         e.last_chat_seq,
                                         e.last_seen.elapsed() > PRESENCE_STALE,
+                                        e.last_seen,
                                     )
                                 });
                                 // stale 除外中に戻ってきた既知ピアは、
@@ -970,10 +976,10 @@ async fn run_mqtt(
                                 // 側で既知なら重複は吸収される）。
                                 let is_new_peer = known
                                     .as_ref()
-                                    .map(|(_, _, _, stale)| *stale)
+                                    .map(|(_, _, _, stale, _)| *stale)
                                     .unwrap_or(true);
                                 let joined_at_ms =
-                                    known.as_ref().map(|(_, j, _, _)| *j).unwrap_or(claimed_at);
+                                    known.as_ref().map(|(_, j, _, _, _)| *j).unwrap_or(claimed_at);
                                 // チャットは seq の増加時だけ発行する。初回
                                 // presence の古い chat は基準記録のみ。
                                 // 入室確定前（claim 再確認中）に増えた分は
@@ -981,7 +987,7 @@ async fn run_mqtt(
                                 // ログだけ残らないように）。
                                 let (last_chat_seq, chat_texts) = chat_emissions(
                                     known.is_none(),
-                                    known.as_ref().map(|(_, _, seq, _)| *seq).unwrap_or(0),
+                                    known.as_ref().map(|(_, _, seq, _, _)| *seq).unwrap_or(0),
                                     presence.chat.as_ref(),
                                     &presence.chats,
                                 );
@@ -989,7 +995,7 @@ async fn run_mqtt(
                                 // 過去へ寄せる。受信時刻基準だと異常終了の
                                 // 残り（最大90秒前）が15秒間 fresh 扱いで
                                 // 席を塞ぐ。実在者は heartbeat で即 fresh 化。
-                                let last_seen = if retain {
+                                let mut last_seen = if retain {
                                     let age = now_secs().saturating_sub(presence.ts);
                                     Instant::now()
                                         .checked_sub(Duration::from_secs(age))
@@ -997,6 +1003,13 @@ async fn run_mqtt(
                                 } else {
                                     Instant::now()
                                 };
+                                // 後着した古い retained で既知相手の
+                                // last_seen を後退させない（降格防止）。
+                                if let Some((_, _, _, _, old_seen)) = &known {
+                                    if *old_seen > last_seen {
+                                        last_seen = *old_seen;
+                                    }
+                                }
                                 peers.insert(peer_id.clone(), PeerEntry {
                                     info: peer.clone(),
                                     last_seen,
@@ -1008,6 +1021,23 @@ async fn run_mqtt(
                                         _ if is_new_peer => {
                                             if !emit(&in_tx, ServerMessage::PeerJoined { peer: peer.clone() }) {
                                                 break 'run;
+                                            }
+                                            // stale復帰の既知ピアは session 側で
+                                            // PeerJoined が重複排除されるため、
+                                            // 状態差分は PeerState でも送る
+                                            // （共有・ミュート表示が古いままに
+                                            // ならないように）。
+                                            if let Some((old, _, _, _, _)) = &known {
+                                                if (old.muted != peer.muted
+                                                    || old.sharing != peer.sharing)
+                                                    && !emit(&in_tx, ServerMessage::PeerState {
+                                                        peer_id: peer.peer_id.clone(),
+                                                        muted: peer.muted,
+                                                        sharing: peer.sharing,
+                                                    })
+                                                {
+                                                    break 'run;
+                                                }
                                             }
                                             let mut rest = Vec::new();
                                             for (from, payload, at) in pending_signals.drain(..) {
@@ -1021,7 +1051,7 @@ async fn run_mqtt(
                                             }
                                             pending_signals = rest;
                                         }
-                                        Some((old, _, _, _))
+                                        Some((old, _, _, _, _))
                                             if (old.muted != peer.muted
                                                 || old.sharing != peer.sharing)
                                                 && !emit(&in_tx, ServerMessage::PeerState {

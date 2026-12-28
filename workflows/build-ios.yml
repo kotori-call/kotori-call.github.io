@@ -24,7 +24,7 @@ jobs:
         run: bash ios/build-ipa.sh
 
       # 配布ファイル名にバージョンを入れる
-      # （例: kotori-call-v1.0.0-beta.20-ios.ipa、script が生成済み。未署名）。
+      # （例: kotori-call-v1.0.0-beta.21-ios.ipa、script が生成済み。未署名）。
       # バージョンは Cargo.toml の workspace version が正。
       - name: Read version
         run: |

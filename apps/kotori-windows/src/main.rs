@@ -2991,7 +2991,16 @@ impl eframe::App for KotoriApp {
                 ui.small("画面共有は部屋に入ってから開始できるよ");
             }
 
-            if self.displays.len() > 1 {
+            // モニタ1台でも行を出す（起動後に増えたモニタを再検出で拾えるように）
+            {
+                if self.displays.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label("共有するモニタが見つからないよ");
+                        if ui.small_button("再検出").clicked() {
+                            self.refresh_displays();
+                        }
+                    });
+                }
                 let mut clicked_display = None;
                 ui.horizontal(|ui| {
                     ui.label("共有するモニタ:");
